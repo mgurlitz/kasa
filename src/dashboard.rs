@@ -1,0 +1,1514 @@
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::{body::Incoming, Method, Request, Response};
+use hyper_util::rt::TokioIo;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use std::collections::HashMap;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use serde::{Serialize, Deserialize};
+use tokio::io::AsyncReadExt;
+
+use crate::kasa_protocol;
+
+async fn run_sunset_update(config: &DashboardConfig) -> bool {
+    // Check if sway is active
+    match crate::sway::check().await {
+        Ok(is_active) => {
+            if !is_active {
+                eprintln!("[sunset-auto] Sway is not active");
+                return false;
+            }
+        },
+        Err(e) => {
+            eprintln!("[sunset-auto] Error checking sway socket: {}", e);
+            return false;
+        }
+    }
+
+    eprintln!("[sunset-auto] Running auto update");
+
+    // Get brightness and color_temp from auto module
+    let (brightness, color_temp) = crate::auto::run();
+    eprintln!("[sunset-auto] Brightness: {:.2}, Color temp: {}K", brightness, color_temp);
+
+    // Update all bulbs
+    for device in &config.devices {
+        // Skip plugs - sunset only affects bulbs
+        if device.is_plug {
+            continue;
+        }
+
+        match tokio::net::TcpStream::connect(&device.host).await {
+            Ok(mut stream) => {
+                let target = crate::kasa_protocol::LightState {
+                    brightness: Some((brightness * 100.0) as u32),
+                    color_temp: Some(color_temp as u32),
+                    err_code: Some(0),
+                    hue: Some(0),
+                    mode: Some("normal".to_string()),
+                    on_off: Some(1),
+                    saturation: Some(0),
+                };
+
+                // Try up to 3 times to set the state
+                for _ in 0..3 {
+                    match crate::kasa_protocol::set_light_state(&mut stream, &target).await {
+                        Ok(state) => {
+                            if state == target {
+                                eprintln!("[sunset-auto]   Success: bulb '{}' at {}", device.name, device.host);
+                                break;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("[sunset-auto]   Error: bulb '{}' at {} - {}", device.name, device.host, e);
+                            break;
+                        }
+                    }
+                }
+
+                // Update cache
+                config.state_cache.lock().await.insert(
+                    device.host.clone(),
+                    DeviceState::Bulb {
+                        is_on: true,
+                        brightness: (brightness * 100.0) as u32
+                    }
+                );
+            },
+            Err(e) => {
+                eprintln!("[sunset-auto]   Connection error: bulb '{}' at {} - {}", device.name, device.host, e);
+            }
+        }
+    }
+
+    eprintln!("[sunset-auto] Auto update complete");
+    true
+}
+
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub name: String,
+    pub host: String,
+    pub is_plug: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum DeviceState {
+    Plug { is_on: bool },
+    Bulb { is_on: bool, brightness: u32 },
+}
+
+pub struct DashboardConfig {
+    pub devices: Vec<Device>,
+    pub state_cache: Arc<Mutex<HashMap<String, DeviceState>>>,
+    pub sunset_enabled: Arc<Mutex<bool>>,
+    pub sunset_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl DashboardConfig {
+    pub fn new(bulbs: &str, plugs: &str) -> Self {
+        let mut devices = Vec::new();
+
+        // Parse plugs: "name=host:port,name2=host2:port2"
+        if !plugs.is_empty() {
+            for entry in plugs.split(',') {
+                if let Some((name, host)) = entry.split_once('=') {
+                    devices.push(Device {
+                        name: name.trim().to_string(),
+                        host: host.trim().to_string(),
+                        is_plug: true,
+                    });
+                }
+            }
+        }
+
+        // Parse bulbs: "name=host:port,name2=host2:port2"
+        if !bulbs.is_empty() {
+            for entry in bulbs.split(',') {
+                if let Some((name, host)) = entry.split_once('=') {
+                    devices.push(Device {
+                        name: name.trim().to_string(),
+                        host: host.trim().to_string(),
+                        is_plug: false,
+                    });
+                }
+            }
+        }
+
+        DashboardConfig {
+            devices,
+            state_cache: Arc::new(Mutex::new(HashMap::new())),
+            sunset_enabled: Arc::new(Mutex::new(false)),
+            sunset_task: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+fn format_html(config: &DashboardConfig) -> String {
+    let css = r#"
+        body {
+            font-family: system-ui, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            background: #1a1a2e;
+            color: #eee;
+        }
+        h1 { margin-bottom: 30px; }
+        .device-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+            gap: 20px;
+            margin-bottom: 30px;
+        }
+        .device-card {
+            background: #2a2a4e;
+            border-radius: 12px;
+            padding: 20px;
+            text-align: center;
+            position: relative;
+        }
+        .device-name {
+            font-size: 1.2em;
+            margin-bottom: 15px;
+            color: #fff;
+        }
+        .device-type {
+            font-size: 0.8em;
+            color: #888;
+            margin-bottom: 10px;
+        }
+        .device-state {
+            position: absolute;
+            top: 12px;
+            right: 12px;
+            font-size: 0.7em;
+            font-weight: 500;
+            opacity: 0.8;
+        }
+        .device-state.on {
+            color: #4CAF50;
+        }
+        .device-state.off {
+            color: #888;
+        }
+        .device-state.unknown {
+            color: #FFC107;
+        }
+        .btn-group {
+            display: flex;
+            gap: 10px;
+            justify-content: center;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        button {
+            padding: 10px 20px;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 1em;
+            transition: transform 0.1s;
+        }
+        button:hover {
+            transform: scale(1.05);
+        }
+        button:active {
+            transform: scale(0.95);
+        }
+        .btn-on {
+            background: #4CAF50;
+            color: white;
+        }
+        .btn-off {
+            background: #f44336;
+            color: white;
+        }
+        .all-controls {
+            background: #3a3a6e;
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 30px;
+        }
+        .all-controls h2 {
+            margin-top: 0;
+            margin-bottom: 15px;
+            text-align: center;
+        }
+        .controls-layout {
+            display: flex;
+            gap: 15px;
+            align-items: center;
+        }
+        .vertical-buttons {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .slider-section {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .status {
+            margin-top: 20px;
+            padding: 10px;
+            border-radius: 8px;
+            display: none;
+        }
+        .status.success {
+            background: #2e7d32;
+            display: block;
+        }
+        .status.error {
+            background: #c62828;
+            display: block;
+        }
+        button:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+            transform: none !important;
+        }
+        button:disabled:hover {
+            transform: none !important;
+        }
+        .spinner {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border: 2px solid rgba(255,255,255,.3);
+            border-radius: 50%;
+            border-top-color: #fff;
+            animation: spin 0.8s linear infinite;
+            margin-right: 5px;
+            vertical-align: middle;
+        }
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+        .status.loading {
+            background: #1565c0;
+            display: block;
+        }
+        button .spinner {
+            display: none;
+        }
+        button.loading .spinner {
+            display: inline-block;
+        }
+        .brightness-controls {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex: 1;
+        }
+        .brightness-controls h3 {
+            display: none;
+        }
+        .slider-container {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex: 1;
+        }
+        .slider-wrapper {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex: 1;
+        }
+        .brightness-slider {
+            flex: 1;
+            height: 8px;
+            border-radius: 4px;
+            background: #1a1a2e;
+            outline: none;
+            -webkit-appearance: none;
+        }
+        .brightness-slider::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background: #4CAF50;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        .brightness-slider::-webkit-slider-thumb:hover {
+            background: #5CBF60;
+        }
+        .brightness-slider::-moz-range-thumb {
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background: #4CAF50;
+            cursor: pointer;
+            border: none;
+            transition: background 0.2s;
+        }
+        .brightness-slider::-moz-range-thumb:hover {
+            background: #5CBF60;
+        }
+        .brightness-slider:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+        }
+        .brightness-value {
+            min-width: 45px;
+            text-align: right;
+            font-weight: bold;
+            color: #4CAF50;
+            font-size: 1.1em;
+        }
+        .preset-buttons {
+            display: flex;
+            gap: 8px;
+            justify-content: center;
+            flex-wrap: wrap;
+        }
+        .btn-preset {
+            background: #2a4a6e;
+            color: #aaccff;
+            padding: 8px 16px;
+            border: 1px solid #3a5a8e;
+            font-size: 0.9em;
+            min-width: 55px;
+        }
+        .btn-preset:hover {
+            background: #3a5a8e;
+            border-color: #4a6a9e;
+        }
+        .btn-preset:active {
+            background: #1a3a5e;
+        }
+        .btn-preset:disabled {
+            background: #1a2a4e;
+            color: #666;
+            border-color: #2a3a5e;
+        }
+        .btn-sunset-on {
+            background: #FF9800;
+            color: white;
+        }
+        .btn-sunset-off {
+            background: #607D8B;
+            color: white;
+        }
+        .color-presets {
+        }
+        .color-presets h3 {
+            font-size: 0.9em;
+            margin: 0 0 10px 0;
+            text-align: center;
+            color: #aaa;
+        }
+        .color-preset-buttons {
+            display: flex;
+            gap: 8px;
+            justify-content: center;
+            flex-wrap: wrap;
+        }
+        .btn-color-preset {
+            padding: 8px 16px;
+            border: 2px solid rgba(255,255,255,0.3);
+            font-size: 0.9em;
+            min-width: 70px;
+            font-weight: 500;
+        }
+        .btn-color-yellow {
+            background: #F5C542;
+            color: #333;
+        }
+        .btn-color-red {
+            background: #E63946;
+            color: white;
+        }
+        .btn-color-white {
+            background: #FFFFFF;
+            color: #333;
+            border-color: #ccc;
+        }
+        .btn-color-blue {
+            background: #1E88E5;
+            color: white;
+        }
+        .btn-color-green {
+            background: #43A047;
+            color: white;
+        }
+        .btn-color-purple {
+            background: #8E44AD;
+            color: white;
+        }
+        .btn-color-orange {
+            background: #FF6F00;
+            color: white;
+        }
+    "#;
+
+    let mut device_cards = String::new();
+    for device in &config.devices {
+        let device_type = if device.is_plug { "Plug" } else { "Bulb" };
+        device_cards.push_str(&format!(
+            r#"
+            <div class="device-card" data-host="{}">
+                <div class="device-type">{}</div>
+                <div class="device-name">{}</div>
+                <div class="device-state unknown" data-state-display>Loading...</div>
+                <div class="btn-group">
+                    <button class="btn-on" onclick="control(this, '{}', '{}', 'on')">
+                        <span class="spinner"></span>
+                        <span class="btn-text">On</span>
+                    </button>
+                    <button class="btn-off" onclick="control(this, '{}', '{}', 'off')">
+                        <span class="spinner"></span>
+                        <span class="btn-text">Off</span>
+                    </button>
+                </div>
+            </div>
+            "#,
+            device.host, device_type, device.name, device.host, device.is_plug, device.host, device.is_plug
+        ));
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+    <title>Kasa Dashboard</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>{}</style>
+</head>
+<body>
+    <div class="all-controls">
+        <div class="controls-layout">
+            <div class="vertical-buttons">
+                <button class="btn-on" onclick="controlAll('on')">
+                    <span class="spinner"></span>
+                    <span class="btn-text">All On</span>
+                </button>
+                <button class="btn-off" onclick="controlAll('off')">
+                    <span class="spinner"></span>
+                    <span class="btn-text">All Off</span>
+                </button>
+                <button id="sunsetOnBtn" class="btn-sunset-on" onclick="toggleSunset(true)" style="display: none;">
+                    <span class="spinner"></span>
+                    <span class="btn-text">Sunset On</span>
+                </button>
+                <button id="sunsetOffBtn" class="btn-sunset-off" onclick="toggleSunset(false)" style="display: none;">
+                    <span class="spinner"></span>
+                    <span class="btn-text">Sunset Off</span>
+                </button>
+            </div>
+            <div class="slider-section">
+                <div class="brightness-controls">
+                    <h3>Brightness</h3>
+                    <div class="slider-container">
+                        <div class="slider-wrapper">
+                            <input
+                                type="range"
+                                id="brightnessSlider"
+                                class="brightness-slider"
+                                min="1"
+                                max="100"
+                                value="50"
+                                oninput="updateBrightnessDisplay(this.value)"
+                                onchange="setBrightnessAll(this.value)"
+                            >
+                            <span id="brightnessValue" class="brightness-value">50%</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="preset-buttons">
+                    <button class="btn-preset" onclick="setBrightnessPreset(1)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">1%</span>
+                    </button>
+                    <button class="btn-preset" onclick="setBrightnessPreset(25)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">25%</span>
+                    </button>
+                    <button class="btn-preset" onclick="setBrightnessPreset(50)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">50%</span>
+                    </button>
+                    <button class="btn-preset" onclick="setBrightnessPreset(75)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">75%</span>
+                    </button>
+                    <button class="btn-preset" onclick="setBrightnessPreset(100)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">100%</span>
+                    </button>
+                </div>
+                <div class="color-presets">
+                    <div class="color-preset-buttons">
+                        <button class="btn-color-preset btn-color-yellow" onclick="setColorPreset(0, 348, 60, 50)">
+                            <span class="spinner"></span>
+                            <span class="btn-text">Yellow</span>
+                        </button>
+                        <button class="btn-color-preset btn-color-red" onclick="setColorPreset(0, 354, 96, 52)">
+                            <span class="spinner"></span>
+                            <span class="btn-text">Red</span>
+                        </button>
+                        <button class="btn-color-preset btn-color-white" onclick="setColorPreset(0, 0, 0, 100)">
+                            <span class="spinner"></span>
+                            <span class="btn-text">White</span>
+                        </button>
+                        <button class="btn-color-preset btn-color-blue" onclick="setColorPreset(0, 240, 100, 50)">
+                            <span class="spinner"></span>
+                            <span class="btn-text">Blue</span>
+                        </button>
+                        <button class="btn-color-preset btn-color-green" onclick="setColorPreset(0, 120, 100, 50)">
+                            <span class="spinner"></span>
+                            <span class="btn-text">Green</span>
+                        </button>
+                        <button class="btn-color-preset btn-color-purple" onclick="setColorPreset(0, 270, 100, 50)">
+                            <span class="spinner"></span>
+                            <span class="btn-text">Purple</span>
+                        </button>
+                        <button class="btn-color-preset btn-color-orange" onclick="setColorPreset(0, 30, 100, 50)">
+                            <span class="spinner"></span>
+                            <span class="btn-text">Orange</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="device-grid">
+        {}
+    </div>
+
+    <div id="status" class="status"></div>
+
+    <script>
+        function updateDeviceState(host, state) {{
+            const deviceCard = document.querySelector(`[data-host="${{host}}"]`);
+            if (!deviceCard) return;
+
+            const stateDisplay = deviceCard.querySelector('[data-state-display]');
+            if (!stateDisplay) return;
+
+            if (state.Plug !== undefined) {{
+                const isOn = state.Plug.is_on;
+                stateDisplay.textContent = isOn ? 'On' : 'Off';
+                stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
+            }} else if (state.Bulb !== undefined) {{
+                const isOn = state.Bulb.is_on;
+                const brightness = state.Bulb.brightness;
+                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
+                stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
+            }}
+        }}
+
+        async function fetchStates() {{
+            try {{
+                const resp = await fetch('/get-states');
+                if (resp.ok) {{
+                    const states = await resp.json();
+                    for (const [host, state] of Object.entries(states)) {{
+                        updateDeviceState(host, state);
+                    }}
+                }} else {{
+                    console.error('Failed to fetch device states:', resp.statusText);
+                }}
+            }} catch (e) {{
+                console.error('Error fetching device states:', e);
+            }}
+        }}
+
+        // Fetch states and sunset status on page load
+        window.addEventListener('DOMContentLoaded', () => {{
+            fetchStates();
+            fetchSunsetStatus();
+        }});
+
+        async function control(buttonEl, host, isPlug, action) {{
+            const statusEl = document.getElementById('status');
+            const deviceCard = buttonEl.closest('.device-card');
+            const deviceButtons = deviceCard.querySelectorAll('button');
+
+            // Disable only this device's buttons and show loading state
+            deviceButtons.forEach(btn => {{
+                btn.disabled = true;
+                btn.classList.add('loading');
+            }});
+
+            // Show loading in status area
+            statusEl.textContent = `Sending ${{action}} command...`;
+            statusEl.className = 'status loading';
+
+            try {{
+                const resp = await fetch('/control', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body: `host=${{encodeURIComponent(host)}}&is_plug=${{isPlug}}&action=${{action}}`
+                }});
+
+                if (resp.ok) {{
+                    statusEl.textContent = `${{action.toUpperCase()}} sent successfully`;
+                    statusEl.className = 'status success';
+
+                    // Update local state display
+                    const isOn = action === 'on';
+                    const stateDisplay = deviceCard.querySelector('[data-state-display]');
+                    if (stateDisplay) {{
+                        if (isPlug === 'true') {{
+                            stateDisplay.textContent = isOn ? 'On' : 'Off';
+                            stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
+                        }} else {{
+                            // For bulbs, preserve brightness in display
+                            const currentText = stateDisplay.textContent;
+                            const brightnessMatch = currentText.match(/(\d+)%/);
+                            const brightness = brightnessMatch ? brightnessMatch[1] : '0';
+                            stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
+                            stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
+                        }}
+                    }}
+                }} else {{
+                    statusEl.textContent = `Error: ${{resp.statusText}}`;
+                    statusEl.className = 'status error';
+                }}
+            }} catch (e) {{
+                statusEl.textContent = `Error: ${{e.message}}`;
+                statusEl.className = 'status error';
+            }} finally {{
+                // Re-enable this device's buttons and hide spinners
+                deviceButtons.forEach(btn => {{
+                    btn.disabled = false;
+                    btn.classList.remove('loading');
+                }});
+            }}
+
+            setTimeout(() => {{ statusEl.style.display = 'none'; }}, 2000);
+        }}
+
+        async function controlAll(action) {{
+            const statusEl = document.getElementById('status');
+            const allButtons = document.querySelectorAll('button');
+            const slider = document.getElementById('brightnessSlider');
+
+            // Disable all buttons and slider, show loading state
+            allButtons.forEach(btn => {{
+                btn.disabled = true;
+                btn.classList.add('loading');
+            }});
+            if (slider) slider.disabled = true;
+
+            // Show loading in status area
+            statusEl.textContent = `Sending ${{action}} to all devices...`;
+            statusEl.className = 'status loading';
+
+            try {{
+                const resp = await fetch('/control-all', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body: `action=${{action}}`
+                }});
+
+                if (resp.ok) {{
+                    statusEl.textContent = `All devices ${{action.toUpperCase()}} sent successfully`;
+                    statusEl.className = 'status success';
+
+                    // Update all device state displays
+                    const isOn = action === 'on';
+                    document.querySelectorAll('.device-card').forEach(card => {{
+                        const stateDisplay = card.querySelector('[data-state-display]');
+                        if (stateDisplay) {{
+                            const currentText = stateDisplay.textContent;
+                            const brightnessMatch = currentText.match(/(\d+)%/);
+                            if (brightnessMatch) {{
+                                // It's a bulb, preserve brightness
+                                const brightness = brightnessMatch[1];
+                                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
+                            }} else {{
+                                // It's a plug
+                                stateDisplay.textContent = isOn ? 'On' : 'Off';
+                            }}
+                            stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
+                        }}
+                    }});
+                }} else {{
+                    statusEl.textContent = `Error: ${{resp.statusText}}`;
+                    statusEl.className = 'status error';
+                }}
+            }} catch (e) {{
+                statusEl.textContent = `Error: ${{e.message}}`;
+                statusEl.className = 'status error';
+            }} finally {{
+                // Re-enable all buttons and slider, hide spinners
+                allButtons.forEach(btn => {{
+                    btn.disabled = false;
+                    btn.classList.remove('loading');
+                }});
+                if (slider) slider.disabled = false;
+            }}
+
+            setTimeout(() => {{ statusEl.style.display = 'none'; }}, 2000);
+        }}
+
+        function updateBrightnessDisplay(value) {{
+            document.getElementById('brightnessValue').textContent = value + '%';
+        }}
+
+        async function setBrightnessAll(brightness) {{
+            const statusEl = document.getElementById('status');
+            const slider = document.getElementById('brightnessSlider');
+            const allControlButtons = document.querySelectorAll('.all-controls button');
+
+            // Disable all controls in the "All Devices" section
+            allControlButtons.forEach(btn => {{
+                btn.disabled = true;
+                btn.classList.add('loading');
+            }});
+            slider.disabled = true;
+
+            // Show loading status
+            statusEl.textContent = `Setting brightness to ${{brightness}}% for all bulbs...`;
+            statusEl.className = 'status loading';
+
+            try {{
+                const resp = await fetch('/set-brightness-all', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body: `brightness=${{encodeURIComponent(brightness)}}`
+                }});
+
+                if (resp.ok) {{
+                    statusEl.textContent = `Brightness set to ${{brightness}}% for all bulbs`;
+                    statusEl.className = 'status success';
+
+                    // Update brightness in bulb state displays
+                    document.querySelectorAll('.device-card').forEach(card => {{
+                        const stateDisplay = card.querySelector('[data-state-display]');
+                        if (stateDisplay) {{
+                            const currentText = stateDisplay.textContent;
+                            // Only update if it has a brightness indicator (is a bulb)
+                            if (currentText.includes('•')) {{
+                                const isOn = currentText.toLowerCase().startsWith('on');
+                                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
+                            }}
+                        }}
+                    }});
+                }} else {{
+                    const errorText = await resp.text();
+                    statusEl.textContent = `Error: ${{errorText}}`;
+                    statusEl.className = 'status error';
+                }}
+            }} catch (e) {{
+                statusEl.textContent = `Error: ${{e.message}}`;
+                statusEl.className = 'status error';
+            }} finally {{
+                // Re-enable all controls
+                allControlButtons.forEach(btn => {{
+                    btn.disabled = false;
+                    btn.classList.remove('loading');
+                }});
+                slider.disabled = false;
+            }}
+
+            setTimeout(() => {{ statusEl.style.display = 'none'; }}, 2000);
+        }}
+
+        function setBrightnessPreset(value) {{
+            // Update slider position
+            const slider = document.getElementById('brightnessSlider');
+            slider.value = value;
+            updateBrightnessDisplay(value);
+
+            // Trigger brightness change
+            setBrightnessAll(value);
+        }}
+
+        async function setColorPreset(colorTemp, hue, saturation, brightness) {{
+            const statusEl = document.getElementById('status');
+            const allControlButtons = document.querySelectorAll('.all-controls button');
+            const slider = document.getElementById('brightnessSlider');
+
+            // Disable all controls in the "All Devices" section
+            allControlButtons.forEach(btn => {{
+                btn.disabled = true;
+                btn.classList.add('loading');
+            }});
+            slider.disabled = true;
+
+            // Show loading status
+            statusEl.textContent = `Setting color preset for all bulbs...`;
+            statusEl.className = 'status loading';
+
+            try {{
+                const resp = await fetch('/set-color-all', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body: `color_temp=${{encodeURIComponent(colorTemp)}}&hue=${{encodeURIComponent(hue)}}&saturation=${{encodeURIComponent(saturation)}}&brightness=${{encodeURIComponent(brightness)}}`
+                }});
+
+                if (resp.ok) {{
+                    statusEl.textContent = `Color preset applied to all bulbs`;
+                    statusEl.className = 'status success';
+
+                    // Update slider and brightness display
+                    slider.value = brightness;
+                    updateBrightnessDisplay(brightness);
+
+                    // Update brightness in bulb state displays
+                    document.querySelectorAll('.device-card').forEach(card => {{
+                        const stateDisplay = card.querySelector('[data-state-display]');
+                        if (stateDisplay) {{
+                            const currentText = stateDisplay.textContent;
+                            // Only update if it has a brightness indicator (is a bulb)
+                            if (currentText.includes('•')) {{
+                                const isOn = currentText.toLowerCase().startsWith('on');
+                                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
+                            }}
+                        }}
+                    }});
+                }} else {{
+                    const errorText = await resp.text();
+                    statusEl.textContent = `Error: ${{errorText}}`;
+                    statusEl.className = 'status error';
+                }}
+            }} catch (e) {{
+                statusEl.textContent = `Error: ${{e.message}}`;
+                statusEl.className = 'status error';
+            }} finally {{
+                // Re-enable all controls
+                allControlButtons.forEach(btn => {{
+                    btn.disabled = false;
+                    btn.classList.remove('loading');
+                }});
+                slider.disabled = false;
+            }}
+
+            setTimeout(() => {{ statusEl.style.display = 'none'; }}, 2000);
+        }}
+
+        async function fetchSunsetStatus() {{
+            try {{
+                const resp = await fetch('/sunset-status');
+                if (resp.ok) {{
+                    const data = await resp.json();
+                    updateSunsetDisplay(data.enabled);
+                }} else {{
+                    console.error('Failed to fetch sunset status:', resp.statusText);
+                }}
+            }} catch (e) {{
+                console.error('Error fetching sunset status:', e);
+            }}
+        }}
+
+        function updateSunsetDisplay(enabled) {{
+            const sunsetOnBtn = document.getElementById('sunsetOnBtn');
+            const sunsetOffBtn = document.getElementById('sunsetOffBtn');
+
+            if (enabled) {{
+                sunsetOnBtn.style.display = 'none';
+                sunsetOffBtn.style.display = 'block';
+            }} else {{
+                sunsetOnBtn.style.display = 'block';
+                sunsetOffBtn.style.display = 'none';
+            }}
+        }}
+
+        async function toggleSunset(enable) {{
+            const statusEl = document.getElementById('status');
+            const sunsetOnBtn = document.getElementById('sunsetOnBtn');
+            const sunsetOffBtn = document.getElementById('sunsetOffBtn');
+            const activeBtn = enable ? sunsetOnBtn : sunsetOffBtn;
+
+            // Disable sunset button and show loading
+            activeBtn.disabled = true;
+            activeBtn.classList.add('loading');
+
+            // Show loading in status area
+            statusEl.textContent = `Turning Sunset ${{enable ? 'ON' : 'OFF'}}...`;
+            statusEl.className = 'status loading';
+
+            try {{
+                const resp = await fetch('/sunset-toggle', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body: `enable=${{enable}}`
+                }});
+
+                if (resp.ok) {{
+                    statusEl.textContent = `Sunset turned ${{enable ? 'ON' : 'OFF'}}`;
+                    statusEl.className = 'status success';
+                    updateSunsetDisplay(enable);
+                }} else {{
+                    statusEl.textContent = `Error: ${{resp.statusText}}`;
+                    statusEl.className = 'status error';
+                }}
+            }} catch (e) {{
+                statusEl.textContent = `Error: ${{e.message}}`;
+                statusEl.className = 'status error';
+            }} finally {{
+                // Re-enable sunset buttons
+                activeBtn.disabled = false;
+                activeBtn.classList.remove('loading');
+            }}
+
+            setTimeout(() => {{ statusEl.style.display = 'none'; }}, 2000);
+        }}
+    </script>
+</body>
+</html>"#,
+        css, device_cards
+    )
+}
+
+async fn fetch_device_state(host: &str, is_plug: bool) -> anyhow::Result<DeviceState> {
+    let mut stream = tokio::net::TcpStream::connect(host).await?;
+
+    if is_plug {
+        let is_on = kasa_protocol::get_outlet_state(&mut stream).await?;
+        Ok(DeviceState::Plug { is_on })
+    } else {
+        let light_state = kasa_protocol::get_light_state(&mut stream).await?;
+        let is_on = light_state.on_off.unwrap_or(0) == 1;
+        let brightness = light_state.brightness.unwrap_or(0);
+        Ok(DeviceState::Bulb { is_on, brightness })
+    }
+}
+
+async fn control_device(host: &str, is_plug: bool, on: bool) -> anyhow::Result<()> {
+    let mut stream = tokio::net::TcpStream::connect(host).await?;
+
+    if is_plug {
+        kasa_protocol::set_outlet_state(&mut stream, on).await?;
+    } else {
+        kasa_protocol::set_light_state(&mut stream, &kasa_protocol::LightState {
+            brightness: None,
+            color_temp: None,
+            err_code: None,
+            hue: None,
+            mode: None,
+            on_off: Some(if on { 1 } else { 0 }),
+            saturation: None,
+        }).await?;
+    }
+
+    Ok(())
+}
+
+async fn set_brightness_all(
+    config: &DashboardConfig,
+    brightness: u32,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+
+    eprintln!("[/set-brightness-all] Request: brightness={} for bulbs only", brightness);
+
+    for device in &config.devices {
+        // Skip plugs - brightness only affects bulbs
+        if device.is_plug {
+            eprintln!("[/set-brightness-all]   Skipping plug '{}'", device.name);
+            continue;
+        }
+
+        match tokio::net::TcpStream::connect(&device.host).await {
+            Ok(mut stream) => {
+                let light_state = kasa_protocol::LightState {
+                    brightness: Some(brightness),
+                    color_temp: None,
+                    err_code: None,
+                    hue: None,
+                    mode: None,
+                    on_off: None,
+                    saturation: None,
+                };
+
+                match kasa_protocol::set_light_state(&mut stream, &light_state).await {
+                    Ok(_) => {
+                        eprintln!("[/set-brightness-all]   Success: bulb '{}' at {} -> brightness {}",
+                            device.name, device.host, brightness);
+
+                        // Update cache with new brightness, preserving on/off state
+                        let is_on = if let Some(DeviceState::Bulb { is_on, .. }) =
+                            config.state_cache.lock().await.get(&device.host) {
+                            *is_on
+                        } else {
+                            true // Assume on if not cached
+                        };
+                        config.state_cache.lock().await.insert(
+                            device.host.clone(),
+                            DeviceState::Bulb { is_on, brightness }
+                        );
+                    },
+                    Err(e) => {
+                        eprintln!("[/set-brightness-all]   Error: bulb '{}' at {} - {}",
+                            device.name, device.host, e);
+                        errors.push(format!("{}: {}", device.name, e));
+                    }
+                }
+            },
+            Err(e) => {
+                eprintln!("[/set-brightness-all]   Connection error: bulb '{}' at {} - {}",
+                    device.name, device.host, e);
+                errors.push(format!("{}: connection failed", device.name));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        eprintln!("[/set-brightness-all] Complete: all bulbs succeeded");
+        Ok(())
+    } else {
+        eprintln!("[/set-brightness-all] Complete: {} bulb(s) failed", errors.len());
+        Err(format!("Errors: {}", errors.join(", ")))
+    }
+}
+
+async fn set_color_all(
+    config: &DashboardConfig,
+    color_temp: u32,
+    hue: u32,
+    saturation: u32,
+    brightness: u32,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+
+    eprintln!("[/set-color-all] Request: color_temp={}, hue={}, saturation={}, brightness={} for bulbs only",
+        color_temp, hue, saturation, brightness);
+
+    for device in &config.devices {
+        // Skip plugs - color only affects bulbs
+        if device.is_plug {
+            eprintln!("[/set-color-all]   Skipping plug '{}'", device.name);
+            continue;
+        }
+
+        match tokio::net::TcpStream::connect(&device.host).await {
+            Ok(mut stream) => {
+                let light_state = kasa_protocol::LightState {
+                    brightness: Some(brightness),
+                    color_temp: Some(color_temp),
+                    err_code: Some(0),
+                    hue: Some(hue),
+                    mode: Some("normal".to_string()),
+                    on_off: Some(1),
+                    saturation: Some(saturation),
+                };
+
+                match kasa_protocol::set_light_state(&mut stream, &light_state).await {
+                    Ok(_) => {
+                        eprintln!("[/set-color-all]   Success: bulb '{}' at {} -> color_temp={}, hue={}, sat={}, brightness={}",
+                            device.name, device.host, color_temp, hue, saturation, brightness);
+
+                        // Update cache
+                        config.state_cache.lock().await.insert(
+                            device.host.clone(),
+                            DeviceState::Bulb { is_on: true, brightness }
+                        );
+                    },
+                    Err(e) => {
+                        eprintln!("[/set-color-all]   Error: bulb '{}' at {} - {}",
+                            device.name, device.host, e);
+                        errors.push(format!("{}: {}", device.name, e));
+                    }
+                }
+            },
+            Err(e) => {
+                eprintln!("[/set-color-all]   Connection error: bulb '{}' at {} - {}",
+                    device.name, device.host, e);
+                errors.push(format!("{}: connection failed", device.name));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        eprintln!("[/set-color-all] Complete: all bulbs succeeded");
+        Ok(())
+    } else {
+        eprintln!("[/set-color-all] Complete: {} bulb(s) failed", errors.len());
+        Err(format!("Errors: {}", errors.join(", ")))
+    }
+}
+
+fn parse_form_data(body: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for pair in body.split('&') {
+        if let Some((key, value)) = pair.split_once('=') {
+            let key = urlencoding_decode(key);
+            let value = urlencoding_decode(value);
+            map.insert(key, value);
+        }
+    }
+    map
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let mut result = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hex: String = chars.by_ref().take(2).collect();
+            if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                result.push(byte as char);
+            }
+        } else if c == '+' {
+            result.push(' ');
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+async fn handle_request(
+    req: Request<Incoming>,
+    config: Arc<DashboardConfig>,
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    use http_body_util::BodyExt;
+
+    let path = req.uri().path();
+    let method = req.method();
+
+    match (method, path) {
+        (&Method::GET, "/" | "/dashboard") => {
+            let html = format_html(&config);
+            Ok(Response::builder()
+                .status(200)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(Full::new(Bytes::from(html)))
+                .unwrap())
+        }
+
+        (&Method::POST, "/control") => {
+            let body = req.collect().await?.to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            let params = parse_form_data(&body_str);
+
+            let host = params.get("host").map(|s| s.as_str()).unwrap_or("");
+            let is_plug = params.get("is_plug").map(|s| s == "true").unwrap_or(false);
+            let action = params.get("action").map(|s| s.as_str()).unwrap_or("");
+
+            let device_type = if is_plug { "plug" } else { "bulb" };
+            eprintln!("[/control] Request: {} {} at {}", action, device_type, host);
+
+            let on = action == "on";
+
+            match control_device(host, is_plug, on).await {
+                Ok(_) => {
+                    eprintln!("[/control] Success: {} {} at {}", action, device_type, host);
+
+                    // Update cache with new state
+                    let new_state = if is_plug {
+                        DeviceState::Plug { is_on: on }
+                    } else {
+                        // For bulbs, preserve brightness if cached, otherwise use 0
+                        let brightness = if let Some(DeviceState::Bulb { brightness, .. }) =
+                            config.state_cache.lock().await.get(host) {
+                            *brightness
+                        } else {
+                            0
+                        };
+                        DeviceState::Bulb { is_on: on, brightness }
+                    };
+                    config.state_cache.lock().await.insert(host.to_string(), new_state);
+
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from("OK")))
+                        .unwrap())
+                },
+                Err(e) => {
+                    eprintln!("[/control] Error: {} {} at {} - {}", action, device_type, host, e);
+                    Ok(Response::builder()
+                        .status(500)
+                        .body(Full::new(Bytes::from(format!("Error: {}", e))))
+                        .unwrap())
+                },
+            }
+        }
+
+        (&Method::POST, "/control-all") => {
+            let body = req.collect().await?.to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            let params = parse_form_data(&body_str);
+
+            let action = params.get("action").map(|s| s.as_str()).unwrap_or("");
+            let on = action == "on";
+
+            eprintln!("[/control-all] Request: {} all devices ({} total)", action, config.devices.len());
+
+            let mut errors = Vec::new();
+            for device in &config.devices {
+                let device_type = if device.is_plug { "plug" } else { "bulb" };
+                match control_device(&device.host, device.is_plug, on).await {
+                    Ok(_) => {
+                        eprintln!("[/control-all]   Success: {} {} '{}' at {}", action, device_type, device.name, device.host);
+
+                        // Update cache with new state
+                        let new_state = if device.is_plug {
+                            DeviceState::Plug { is_on: on }
+                        } else {
+                            // For bulbs, preserve brightness if cached, otherwise use 0
+                            let brightness = if let Some(DeviceState::Bulb { brightness, .. }) =
+                                config.state_cache.lock().await.get(&device.host) {
+                                *brightness
+                            } else {
+                                0
+                            };
+                            DeviceState::Bulb { is_on: on, brightness }
+                        };
+                        config.state_cache.lock().await.insert(device.host.clone(), new_state);
+                    },
+                    Err(e) => {
+                        eprintln!("[/control-all]   Error: {} {} '{}' at {} - {}", action, device_type, device.name, device.host, e);
+                        errors.push(format!("{}: {}", device.name, e));
+                    }
+                }
+            }
+
+            if errors.is_empty() {
+                eprintln!("[/control-all] Complete: all devices succeeded");
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from("OK")))
+                    .unwrap())
+            } else {
+                eprintln!("[/control-all] Complete: {} device(s) failed", errors.len());
+                Ok(Response::builder()
+                    .status(500)
+                    .body(Full::new(Bytes::from(format!("Errors: {}", errors.join(", ")))))
+                    .unwrap())
+            }
+        }
+
+        (&Method::POST, "/set-brightness-all") => {
+            let body = req.collect().await?.to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            let params = parse_form_data(&body_str);
+
+            let brightness_str = params.get("brightness").map(|s| s.as_str()).unwrap_or("50");
+            let brightness: u32 = brightness_str.parse().unwrap_or(50).clamp(1, 100);
+
+            match set_brightness_all(&config, brightness).await {
+                Ok(_) => {
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from("OK")))
+                        .unwrap())
+                },
+                Err(e) => {
+                    Ok(Response::builder()
+                        .status(500)
+                        .body(Full::new(Bytes::from(e)))
+                        .unwrap())
+                }
+            }
+        }
+
+        (&Method::POST, "/set-color-all") => {
+            let body = req.collect().await?.to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            let params = parse_form_data(&body_str);
+
+            let color_temp: u32 = params.get("color_temp")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let hue: u32 = params.get("hue")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+                .clamp(0, 360);
+            let saturation: u32 = params.get("saturation")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+                .clamp(0, 100);
+            let brightness: u32 = params.get("brightness")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(50)
+                .clamp(1, 100);
+
+            match set_color_all(&config, color_temp, hue, saturation, brightness).await {
+                Ok(_) => {
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from("OK")))
+                        .unwrap())
+                },
+                Err(e) => {
+                    Ok(Response::builder()
+                        .status(500)
+                        .body(Full::new(Bytes::from(e)))
+                        .unwrap())
+                }
+            }
+        }
+
+        (&Method::GET, "/get-states") => {
+            eprintln!("[/get-states] Returning cached device states");
+
+            // Return cached states
+            let states = config.state_cache.lock().await.clone();
+
+            match serde_json::to_string(&states) {
+                Ok(json) => {
+                    Ok(Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(json)))
+                        .unwrap())
+                },
+                Err(e) => {
+                    Ok(Response::builder()
+                        .status(500)
+                        .body(Full::new(Bytes::from(format!("JSON error: {}", e))))
+                        .unwrap())
+                }
+            }
+        }
+
+        (&Method::GET, "/sunset-status") => {
+            let enabled = *config.sunset_enabled.lock().await;
+            let json = format!(r#"{{"enabled":{}}}"#, enabled);
+
+            Ok(Response::builder()
+                .status(200)
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(json)))
+                .unwrap())
+        }
+
+        (&Method::POST, "/sunset-toggle") => {
+            let body = req.collect().await?.to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            let params = parse_form_data(&body_str);
+
+            let enable = params.get("enable").map(|s| s == "true").unwrap_or(false);
+
+            eprintln!("[/sunset-toggle] Request: enable={}", enable);
+
+            if enable {
+                // Run update immediately
+                let success = run_sunset_update(&config).await;
+
+                if !success {
+                    eprintln!("[/sunset-toggle] Initial update failed, not enabling sunset mode");
+                    Ok(Response::builder()
+                        .status(500)
+                        .body(Full::new(Bytes::from("Sway not active or update failed")))
+                        .unwrap())
+                } else {
+                    // Spawn background task
+                    let config_clone = config.clone();
+                    let handle = tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
+
+                            // Check if still enabled
+                            let enabled = *config_clone.sunset_enabled.lock().await;
+                            if !enabled {
+                                eprintln!("[sunset-auto] Sunset disabled, stopping task");
+                                break;
+                            }
+
+                            let success = run_sunset_update(&config_clone).await;
+                            if !success {
+                                eprintln!("[sunset-auto] Update failed, disabling sunset mode");
+                                *config_clone.sunset_enabled.lock().await = false;
+                                break;
+                            }
+                        }
+                    });
+
+                    // Store the task handle
+                    *config.sunset_task.lock().await = Some(handle);
+                    *config.sunset_enabled.lock().await = true;
+
+                    eprintln!("[/sunset-toggle] Sunset mode enabled with background task");
+
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from("OK")))
+                        .unwrap())
+                }
+            } else {
+                // Disable sunset mode
+                *config.sunset_enabled.lock().await = false;
+
+                // Abort the background task if it exists
+                if let Some(handle) = config.sunset_task.lock().await.take() {
+                    handle.abort();
+                    eprintln!("[/sunset-toggle] Background task aborted");
+                }
+
+                eprintln!("[/sunset-toggle] Sunset mode disabled");
+
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from("OK")))
+                    .unwrap())
+            }
+        }
+
+        _ => {
+            Ok(Response::builder()
+                .status(404)
+                .body(Full::new(Bytes::from("Not found")))
+                .unwrap())
+        }
+    }
+}
+
+pub async fn run(port: u16, bulbs: &str, plugs: &str) -> anyhow::Result<()> {
+    let config = Arc::new(DashboardConfig::new(bulbs, plugs));
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = TcpListener::bind(addr).await?;
+
+    eprintln!("Dashboard: http://localhost:{}/", port);
+    eprintln!("Devices:");
+    for device in &config.devices {
+        let device_type = if device.is_plug { "plug" } else { "bulb" };
+        eprintln!("  - {} ({}) @ {}", device.name, device_type, device.host);
+    }
+
+    // Fetch initial device states in the background
+    let config_for_fetch = config.clone();
+    tokio::spawn(async move {
+        eprintln!("Fetching initial device states in background...");
+        for device in &config_for_fetch.devices {
+            match fetch_device_state(&device.host, device.is_plug).await {
+                Ok(state) => {
+                    eprintln!("  - '{}': {:?}", device.name, state);
+                    config_for_fetch.state_cache.lock().await.insert(device.host.clone(), state);
+                },
+                Err(e) => {
+                    eprintln!("  - '{}': Failed to fetch state - {}", device.name, e);
+                }
+            }
+        }
+        eprintln!("Initial state fetch complete");
+    });
+
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let io = TokioIo::new(stream);
+        let config = config.clone();
+
+        tokio::spawn(async move {
+            let service = service_fn(move |req| {
+                let config = config.clone();
+                async move { handle_request(req, config).await }
+            });
+
+            if let Err(err) = http1::Builder::new()
+                .serve_connection(io, service)
+                .await
+            {
+                eprintln!("Server error: {}", err);
+            }
+        });
+    }
+}

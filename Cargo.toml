@@ -1,0 +1,21 @@
+[package]
+authors = ["Michael Gurlitz <michael@gurlitz.org>"]
+edition = "2024"
+# If you change the name here, you must also do it in flake.nix (and run `cargo generate-lockfile` afterwards)
+name = "kasa"
+description = "A Rust CLI for controlling TP-Link Kasa smart bulbs and plugs"
+version = "1.0.0"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+anyhow = "*"
+chrono = "*"
+clap = { version = "*", features = ["derive"] }
+serde_json = "*"
+serde = {version = "*", features = ["derive"] }
+sunrise = "*"
+tokio = { version = "*", features = ["full"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
