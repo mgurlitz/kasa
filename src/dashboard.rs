@@ -7,13 +7,38 @@ use hyper::service::service_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use serde::{Serialize, Deserialize};
 use tokio::io::AsyncReadExt;
 
 use crate::kasa_protocol;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceType {
+    Plug,
+    Bulb,
+    Dimmer,
+}
+
+impl DeviceType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeviceType::Plug => "plug",
+            DeviceType::Bulb => "bulb",
+            DeviceType::Dimmer => "dimmer",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            DeviceType::Plug => "Plug",
+            DeviceType::Bulb => "Bulb",
+            DeviceType::Dimmer => "Dimmer",
+        }
+    }
+}
 
 async fn run_sunset_update(config: &DashboardConfig) -> bool {
     // Check if sway is active
@@ -36,53 +61,91 @@ async fn run_sunset_update(config: &DashboardConfig) -> bool {
     let (brightness, color_temp) = crate::auto::run();
     eprintln!("[sunset-auto] Brightness: {:.2}, Color temp: {}K", brightness, color_temp);
 
-    // Update all bulbs
+    let locked = config.locked_devices.lock().await;
+
+    // Update all bulbs and dimmers
     for device in &config.devices {
-        // Skip plugs - sunset only affects bulbs
-        if device.is_plug {
+        // Skip plugs - sunset only affects bulbs and dimmers
+        if device.device_type == DeviceType::Plug {
             continue;
         }
 
-        match tokio::net::TcpStream::connect(&device.host).await {
-            Ok(mut stream) => {
-                let target = crate::kasa_protocol::LightState {
-                    brightness: Some((brightness * 100.0) as u32),
-                    color_temp: Some(color_temp as u32),
-                    err_code: Some(0),
-                    hue: Some(0),
-                    mode: Some("normal".to_string()),
-                    on_off: Some(1),
-                    saturation: Some(0),
-                };
+        // Skip locked devices
+        if locked.contains(&device.host) {
+            eprintln!("[sunset-auto]   Skipping locked device '{}' at {}", device.name, device.host);
+            continue;
+        }
 
-                // Try up to 3 times to set the state
-                for _ in 0..3 {
-                    match crate::kasa_protocol::set_light_state(&mut stream, &target).await {
-                        Ok(state) => {
-                            if state == target {
-                                eprintln!("[sunset-auto]   Success: bulb '{}' at {}", device.name, device.host);
-                                break;
+        match device.device_type {
+            DeviceType::Bulb => {
+                match tokio::net::TcpStream::connect(&device.host).await {
+                    Ok(mut stream) => {
+                        let target = crate::kasa_protocol::LightState {
+                            brightness: Some((brightness * 100.0) as u32),
+                            color_temp: Some(color_temp as u32),
+                            err_code: Some(0),
+                            hue: Some(0),
+                            mode: Some("normal".to_string()),
+                            on_off: Some(1),
+                            saturation: Some(0),
+                        };
+
+                        // Try up to 3 times to set the state
+                        for _ in 0..3 {
+                            match crate::kasa_protocol::set_light_state(&mut stream, &target).await {
+                                Ok(state) => {
+                                    if state == target {
+                                        eprintln!("[sunset-auto]   Success: bulb '{}' at {}", device.name, device.host);
+                                        break;
+                                    }
+                                },
+                                Err(e) => {
+                                    eprintln!("[sunset-auto]   Error: bulb '{}' at {} - {}", device.name, device.host, e);
+                                    break;
+                                }
                             }
-                        },
-                        Err(e) => {
-                            eprintln!("[sunset-auto]   Error: bulb '{}' at {} - {}", device.name, device.host, e);
-                            break;
                         }
+
+                        // Update cache
+                        config.state_cache.lock().await.insert(
+                            device.host.clone(),
+                            DeviceState::Bulb {
+                                is_on: true,
+                                brightness: (brightness * 100.0) as u32
+                            }
+                        );
+                    },
+                    Err(e) => {
+                        eprintln!("[sunset-auto]   Connection error: bulb '{}' at {} - {}", device.name, device.host, e);
                     }
                 }
-
-                // Update cache
-                config.state_cache.lock().await.insert(
-                    device.host.clone(),
-                    DeviceState::Bulb {
-                        is_on: true,
-                        brightness: (brightness * 100.0) as u32
-                    }
-                );
             },
-            Err(e) => {
-                eprintln!("[sunset-auto]   Connection error: bulb '{}' at {} - {}", device.name, device.host, e);
-            }
+            DeviceType::Dimmer => {
+                let dimmer_brightness = (brightness * 100.0) as u8;
+                match tokio::net::TcpStream::connect(&device.host).await {
+                    Ok(mut stream) => {
+                        match crate::magic_home::set_brightness(&mut stream, dimmer_brightness).await {
+                            Ok(_) => {
+                                eprintln!("[sunset-auto]   Success: dimmer '{}' at {} -> brightness {}", device.name, device.host, dimmer_brightness);
+                                config.state_cache.lock().await.insert(
+                                    device.host.clone(),
+                                    DeviceState::Dimmer {
+                                        is_on: true,
+                                        brightness: dimmer_brightness as u32,
+                                    }
+                                );
+                            },
+                            Err(e) => {
+                                eprintln!("[sunset-auto]   Error: dimmer '{}' at {} - {}", device.name, device.host, e);
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("[sunset-auto]   Connection error: dimmer '{}' at {} - {}", device.name, device.host, e);
+                    }
+                }
+            },
+            DeviceType::Plug => {},
         }
     }
 
@@ -94,13 +157,14 @@ async fn run_sunset_update(config: &DashboardConfig) -> bool {
 pub struct Device {
     pub name: String,
     pub host: String,
-    pub is_plug: bool,
+    pub device_type: DeviceType,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum DeviceState {
     Plug { is_on: bool },
     Bulb { is_on: bool, brightness: u32 },
+    Dimmer { is_on: bool, brightness: u32 },
 }
 
 pub struct DashboardConfig {
@@ -108,10 +172,11 @@ pub struct DashboardConfig {
     pub state_cache: Arc<Mutex<HashMap<String, DeviceState>>>,
     pub sunset_enabled: Arc<Mutex<bool>>,
     pub sunset_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    pub locked_devices: Arc<Mutex<HashSet<String>>>,
 }
 
 impl DashboardConfig {
-    pub fn new(bulbs: &str, plugs: &str) -> Self {
+    pub fn new(bulbs: &str, plugs: &str, dimmers: &str) -> Self {
         let mut devices = Vec::new();
 
         // Parse plugs: "name=host:port,name2=host2:port2"
@@ -121,7 +186,7 @@ impl DashboardConfig {
                     devices.push(Device {
                         name: name.trim().to_string(),
                         host: host.trim().to_string(),
-                        is_plug: true,
+                        device_type: DeviceType::Plug,
                     });
                 }
             }
@@ -134,7 +199,20 @@ impl DashboardConfig {
                     devices.push(Device {
                         name: name.trim().to_string(),
                         host: host.trim().to_string(),
-                        is_plug: false,
+                        device_type: DeviceType::Bulb,
+                    });
+                }
+            }
+        }
+
+        // Parse dimmers: "name=host:port,name2=host2:port2"
+        if !dimmers.is_empty() {
+            for entry in dimmers.split(',') {
+                if let Some((name, host)) = entry.split_once('=') {
+                    devices.push(Device {
+                        name: name.trim().to_string(),
+                        host: host.trim().to_string(),
+                        device_type: DeviceType::Dimmer,
                     });
                 }
             }
@@ -145,6 +223,7 @@ impl DashboardConfig {
             state_cache: Arc::new(Mutex::new(HashMap::new())),
             sunset_enabled: Arc::new(Mutex::new(false)),
             sunset_task: Arc::new(Mutex::new(None)),
+            locked_devices: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -172,6 +251,10 @@ fn format_html(config: &DashboardConfig) -> String {
             padding: 20px;
             text-align: center;
             position: relative;
+            border: 2px solid transparent;
+        }
+        .device-card.locked {
+            border-color: #FF9800;
         }
         .device-name {
             font-size: 1.2em;
@@ -228,6 +311,29 @@ fn format_html(config: &DashboardConfig) -> String {
         .btn-off {
             background: #f44336;
             color: white;
+        }
+        .btn-lock {
+            position: absolute;
+            top: 8px;
+            left: 8px;
+            padding: 4px 8px;
+            font-size: 0.7em;
+            background: #555;
+            color: #ccc;
+            border-radius: 6px;
+        }
+        .btn-lock.locked {
+            background: #FF9800;
+            color: #fff;
+        }
+        .lock-badge {
+            display: none;
+            font-size: 0.7em;
+            color: #FF9800;
+            margin-bottom: 5px;
+        }
+        .device-card.locked .lock-badge {
+            display: block;
         }
         .all-controls {
             background: #3a3a6e;
@@ -455,26 +561,32 @@ fn format_html(config: &DashboardConfig) -> String {
 
     let mut device_cards = String::new();
     for device in &config.devices {
-        let device_type = if device.is_plug { "Plug" } else { "Bulb" };
+        let device_type_str = device.device_type.display_name();
+        let device_type_param = device.device_type.as_str();
         device_cards.push_str(&format!(
             r#"
-            <div class="device-card" data-host="{}">
-                <div class="device-type">{}</div>
-                <div class="device-name">{}</div>
+            <div class="device-card" data-host="{host}" data-device-type="{dtype}">
+                <button class="btn-lock" onclick="toggleLock('{host}')" data-lock-btn>Lock</button>
+                <div class="lock-badge" data-lock-badge>Locked</div>
+                <div class="device-type">{display}</div>
+                <div class="device-name">{name}</div>
                 <div class="device-state unknown" data-state-display>Loading...</div>
                 <div class="btn-group">
-                    <button class="btn-on" onclick="control(this, '{}', '{}', 'on')">
+                    <button class="btn-on" onclick="control(this, '{host}', '{dtype}', 'on')">
                         <span class="spinner"></span>
                         <span class="btn-text">On</span>
                     </button>
-                    <button class="btn-off" onclick="control(this, '{}', '{}', 'off')">
+                    <button class="btn-off" onclick="control(this, '{host}', '{dtype}', 'off')">
                         <span class="spinner"></span>
                         <span class="btn-text">Off</span>
                     </button>
                 </div>
             </div>
             "#,
-            device.host, device_type, device.name, device.host, device.is_plug, device.host, device.is_plug
+            host = device.host,
+            dtype = device_type_param,
+            display = device_type_str,
+            name = device.name,
         ));
     }
 
@@ -591,6 +703,8 @@ fn format_html(config: &DashboardConfig) -> String {
     <div id="status" class="status"></div>
 
     <script>
+        let lockedHosts = new Set();
+
         function updateDeviceState(host, state) {{
             const deviceCard = document.querySelector(`[data-host="${{host}}"]`);
             if (!deviceCard) return;
@@ -605,8 +719,61 @@ fn format_html(config: &DashboardConfig) -> String {
             }} else if (state.Bulb !== undefined) {{
                 const isOn = state.Bulb.is_on;
                 const brightness = state.Bulb.brightness;
-                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
+                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} · ${{brightness}}%`;
                 stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
+            }} else if (state.Dimmer !== undefined) {{
+                const isOn = state.Dimmer.is_on;
+                const brightness = state.Dimmer.brightness;
+                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} · ${{brightness}}%`;
+                stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
+            }}
+        }}
+
+        function updateLockDisplay() {{
+            document.querySelectorAll('.device-card').forEach(card => {{
+                const host = card.dataset.host;
+                const lockBtn = card.querySelector('[data-lock-btn]');
+                if (lockedHosts.has(host)) {{
+                    card.classList.add('locked');
+                    if (lockBtn) lockBtn.classList.add('locked');
+                }} else {{
+                    card.classList.remove('locked');
+                    if (lockBtn) lockBtn.classList.remove('locked');
+                }}
+            }});
+        }}
+
+        async function fetchLockStatus() {{
+            try {{
+                const resp = await fetch('/get-locks');
+                if (resp.ok) {{
+                    const hosts = await resp.json();
+                    lockedHosts = new Set(hosts);
+                    updateLockDisplay();
+                }}
+            }} catch (e) {{
+                console.error('Error fetching lock status:', e);
+            }}
+        }}
+
+        async function toggleLock(host) {{
+            try {{
+                const resp = await fetch('/toggle-lock', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body: `host=${{encodeURIComponent(host)}}`
+                }});
+                if (resp.ok) {{
+                    const data = await resp.json();
+                    if (data.locked) {{
+                        lockedHosts.add(host);
+                    }} else {{
+                        lockedHosts.delete(host);
+                    }}
+                    updateLockDisplay();
+                }}
+            }} catch (e) {{
+                console.error('Error toggling lock:', e);
             }}
         }}
 
@@ -626,16 +793,17 @@ fn format_html(config: &DashboardConfig) -> String {
             }}
         }}
 
-        // Fetch states and sunset status on page load
+        // Fetch states, sunset status, and lock status on page load
         window.addEventListener('DOMContentLoaded', () => {{
             fetchStates();
             fetchSunsetStatus();
+            fetchLockStatus();
         }});
 
-        async function control(buttonEl, host, isPlug, action) {{
+        async function control(buttonEl, host, deviceType, action) {{
             const statusEl = document.getElementById('status');
             const deviceCard = buttonEl.closest('.device-card');
-            const deviceButtons = deviceCard.querySelectorAll('button');
+            const deviceButtons = deviceCard.querySelectorAll('button:not([data-lock-btn])');
 
             // Disable only this device's buttons and show loading state
             deviceButtons.forEach(btn => {{
@@ -651,7 +819,7 @@ fn format_html(config: &DashboardConfig) -> String {
                 const resp = await fetch('/control', {{
                     method: 'POST',
                     headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
-                    body: `host=${{encodeURIComponent(host)}}&is_plug=${{isPlug}}&action=${{action}}`
+                    body: `host=${{encodeURIComponent(host)}}&device_type=${{deviceType}}&action=${{action}}`
                 }});
 
                 if (resp.ok) {{
@@ -662,15 +830,15 @@ fn format_html(config: &DashboardConfig) -> String {
                     const isOn = action === 'on';
                     const stateDisplay = deviceCard.querySelector('[data-state-display]');
                     if (stateDisplay) {{
-                        if (isPlug === 'true') {{
+                        if (deviceType === 'plug') {{
                             stateDisplay.textContent = isOn ? 'On' : 'Off';
                             stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
                         }} else {{
-                            // For bulbs, preserve brightness in display
+                            // For bulbs and dimmers, preserve brightness in display
                             const currentText = stateDisplay.textContent;
                             const brightnessMatch = currentText.match(/(\d+)%/);
                             const brightness = brightnessMatch ? brightnessMatch[1] : '0';
-                            stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
+                            stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} · ${{brightness}}%`;
                             stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
                         }}
                     }}
@@ -719,19 +887,19 @@ fn format_html(config: &DashboardConfig) -> String {
                     statusEl.textContent = `All devices ${{action.toUpperCase()}} sent successfully`;
                     statusEl.className = 'status success';
 
-                    // Update all device state displays
+                    // Update all unlocked device state displays
                     const isOn = action === 'on';
                     document.querySelectorAll('.device-card').forEach(card => {{
+                        const host = card.dataset.host;
+                        if (lockedHosts.has(host)) return;
                         const stateDisplay = card.querySelector('[data-state-display]');
                         if (stateDisplay) {{
                             const currentText = stateDisplay.textContent;
                             const brightnessMatch = currentText.match(/(\d+)%/);
                             if (brightnessMatch) {{
-                                // It's a bulb, preserve brightness
                                 const brightness = brightnessMatch[1];
-                                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
+                                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} · ${{brightness}}%`;
                             }} else {{
-                                // It's a plug
                                 stateDisplay.textContent = isOn ? 'On' : 'Off';
                             }}
                             stateDisplay.className = `device-state ${{isOn ? 'on' : 'off'}}`;
@@ -773,7 +941,7 @@ fn format_html(config: &DashboardConfig) -> String {
             slider.disabled = true;
 
             // Show loading status
-            statusEl.textContent = `Setting brightness to ${{brightness}}% for all bulbs...`;
+            statusEl.textContent = `Setting brightness to ${{brightness}}% for all bulbs/dimmers...`;
             statusEl.className = 'status loading';
 
             try {{
@@ -784,19 +952,20 @@ fn format_html(config: &DashboardConfig) -> String {
                 }});
 
                 if (resp.ok) {{
-                    statusEl.textContent = `Brightness set to ${{brightness}}% for all bulbs`;
+                    statusEl.textContent = `Brightness set to ${{brightness}}%`;
                     statusEl.className = 'status success';
 
-                    // Update brightness in bulb state displays
+                    // Update brightness in bulb/dimmer state displays (skip locked)
                     document.querySelectorAll('.device-card').forEach(card => {{
+                        const host = card.dataset.host;
+                        if (lockedHosts.has(host)) return;
+                        const dtype = card.dataset.deviceType;
+                        if (dtype === 'plug') return;
                         const stateDisplay = card.querySelector('[data-state-display]');
                         if (stateDisplay) {{
                             const currentText = stateDisplay.textContent;
-                            // Only update if it has a brightness indicator (is a bulb)
-                            if (currentText.includes('•')) {{
-                                const isOn = currentText.toLowerCase().startsWith('on');
-                                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
-                            }}
+                            const isOn = currentText.toLowerCase().startsWith('on');
+                            stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} · ${{brightness}}%`;
                         }}
                     }});
                 }} else {{
@@ -860,15 +1029,18 @@ fn format_html(config: &DashboardConfig) -> String {
                     slider.value = brightness;
                     updateBrightnessDisplay(brightness);
 
-                    // Update brightness in bulb state displays
+                    // Update brightness in bulb state displays (skip locked and non-bulbs)
                     document.querySelectorAll('.device-card').forEach(card => {{
+                        const host = card.dataset.host;
+                        if (lockedHosts.has(host)) return;
+                        const dtype = card.dataset.deviceType;
+                        if (dtype !== 'bulb') return;
                         const stateDisplay = card.querySelector('[data-state-display]');
                         if (stateDisplay) {{
                             const currentText = stateDisplay.textContent;
-                            // Only update if it has a brightness indicator (is a bulb)
-                            if (currentText.includes('•')) {{
+                            if (currentText.includes('·')) {{
                                 const isOn = currentText.toLowerCase().startsWith('on');
-                                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} • ${{brightness}}%`;
+                                stateDisplay.textContent = `${{isOn ? 'On' : 'Off'}} · ${{brightness}}%`;
                             }}
                         }}
                     }});
@@ -966,35 +1138,50 @@ fn format_html(config: &DashboardConfig) -> String {
     )
 }
 
-async fn fetch_device_state(host: &str, is_plug: bool) -> anyhow::Result<DeviceState> {
-    let mut stream = tokio::net::TcpStream::connect(host).await?;
-
-    if is_plug {
-        let is_on = kasa_protocol::get_outlet_state(&mut stream).await?;
-        Ok(DeviceState::Plug { is_on })
-    } else {
-        let light_state = kasa_protocol::get_light_state(&mut stream).await?;
-        let is_on = light_state.on_off.unwrap_or(0) == 1;
-        let brightness = light_state.brightness.unwrap_or(0);
-        Ok(DeviceState::Bulb { is_on, brightness })
+async fn fetch_device_state(host: &str, device_type: &DeviceType) -> anyhow::Result<DeviceState> {
+    match device_type {
+        DeviceType::Plug => {
+            let mut stream = tokio::net::TcpStream::connect(host).await?;
+            let is_on = kasa_protocol::get_outlet_state(&mut stream).await?;
+            Ok(DeviceState::Plug { is_on })
+        },
+        DeviceType::Bulb => {
+            let mut stream = tokio::net::TcpStream::connect(host).await?;
+            let light_state = kasa_protocol::get_light_state(&mut stream).await?;
+            let is_on = light_state.on_off.unwrap_or(0) == 1;
+            let brightness = light_state.brightness.unwrap_or(0);
+            Ok(DeviceState::Bulb { is_on, brightness })
+        },
+        DeviceType::Dimmer => {
+            // Magic Home has no query protocol, return default state
+            Ok(DeviceState::Dimmer { is_on: false, brightness: 0 })
+        },
     }
 }
 
-async fn control_device(host: &str, is_plug: bool, on: bool) -> anyhow::Result<()> {
-    let mut stream = tokio::net::TcpStream::connect(host).await?;
-
-    if is_plug {
-        kasa_protocol::set_outlet_state(&mut stream, on).await?;
-    } else {
-        kasa_protocol::set_light_state(&mut stream, &kasa_protocol::LightState {
-            brightness: None,
-            color_temp: None,
-            err_code: None,
-            hue: None,
-            mode: None,
-            on_off: Some(if on { 1 } else { 0 }),
-            saturation: None,
-        }).await?;
+async fn control_device(host: &str, device_type: &str, on: bool) -> anyhow::Result<()> {
+    match device_type {
+        "plug" => {
+            let mut stream = tokio::net::TcpStream::connect(host).await?;
+            kasa_protocol::set_outlet_state(&mut stream, on).await?;
+        },
+        "dimmer" => {
+            let mut stream = tokio::net::TcpStream::connect(host).await?;
+            crate::magic_home::set_on(&mut stream, on).await?;
+        },
+        _ => {
+            // "bulb" or anything else defaults to bulb behavior
+            let mut stream = tokio::net::TcpStream::connect(host).await?;
+            kasa_protocol::set_light_state(&mut stream, &kasa_protocol::LightState {
+                brightness: None,
+                color_temp: None,
+                err_code: None,
+                hue: None,
+                mode: None,
+                on_off: Some(if on { 1 } else { 0 }),
+                saturation: None,
+            }).await?;
+        },
     }
 
     Ok(())
@@ -1005,65 +1192,110 @@ async fn set_brightness_all(
     brightness: u32,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
+    let locked = config.locked_devices.lock().await;
 
-    eprintln!("[/set-brightness-all] Request: brightness={} for bulbs only", brightness);
+    eprintln!("[/set-brightness-all] Request: brightness={} for bulbs and dimmers", brightness);
 
     for device in &config.devices {
-        // Skip plugs - brightness only affects bulbs
-        if device.is_plug {
+        // Skip plugs - brightness only affects bulbs and dimmers
+        if device.device_type == DeviceType::Plug {
             eprintln!("[/set-brightness-all]   Skipping plug '{}'", device.name);
             continue;
         }
 
-        match tokio::net::TcpStream::connect(&device.host).await {
-            Ok(mut stream) => {
-                let light_state = kasa_protocol::LightState {
-                    brightness: Some(brightness),
-                    color_temp: None,
-                    err_code: None,
-                    hue: None,
-                    mode: None,
-                    on_off: None,
-                    saturation: None,
-                };
+        // Skip locked devices
+        if locked.contains(&device.host) {
+            eprintln!("[/set-brightness-all]   Skipping locked device '{}'", device.name);
+            continue;
+        }
 
-                match kasa_protocol::set_light_state(&mut stream, &light_state).await {
-                    Ok(_) => {
-                        eprintln!("[/set-brightness-all]   Success: bulb '{}' at {} -> brightness {}",
-                            device.name, device.host, brightness);
-
-                        // Update cache with new brightness, preserving on/off state
-                        let is_on = if let Some(DeviceState::Bulb { is_on, .. }) =
-                            config.state_cache.lock().await.get(&device.host) {
-                            *is_on
-                        } else {
-                            true // Assume on if not cached
+        match &device.device_type {
+            DeviceType::Bulb => {
+                match tokio::net::TcpStream::connect(&device.host).await {
+                    Ok(mut stream) => {
+                        let light_state = kasa_protocol::LightState {
+                            brightness: Some(brightness),
+                            color_temp: None,
+                            err_code: None,
+                            hue: None,
+                            mode: None,
+                            on_off: None,
+                            saturation: None,
                         };
-                        config.state_cache.lock().await.insert(
-                            device.host.clone(),
-                            DeviceState::Bulb { is_on, brightness }
-                        );
+
+                        match kasa_protocol::set_light_state(&mut stream, &light_state).await {
+                            Ok(_) => {
+                                eprintln!("[/set-brightness-all]   Success: bulb '{}' at {} -> brightness {}",
+                                    device.name, device.host, brightness);
+
+                                // Update cache with new brightness, preserving on/off state
+                                let is_on = if let Some(DeviceState::Bulb { is_on, .. }) =
+                                    config.state_cache.lock().await.get(&device.host) {
+                                    *is_on
+                                } else {
+                                    true // Assume on if not cached
+                                };
+                                config.state_cache.lock().await.insert(
+                                    device.host.clone(),
+                                    DeviceState::Bulb { is_on, brightness }
+                                );
+                            },
+                            Err(e) => {
+                                eprintln!("[/set-brightness-all]   Error: bulb '{}' at {} - {}",
+                                    device.name, device.host, e);
+                                errors.push(format!("{}: {}", device.name, e));
+                            }
+                        }
                     },
                     Err(e) => {
-                        eprintln!("[/set-brightness-all]   Error: bulb '{}' at {} - {}",
+                        eprintln!("[/set-brightness-all]   Connection error: bulb '{}' at {} - {}",
                             device.name, device.host, e);
-                        errors.push(format!("{}: {}", device.name, e));
+                        errors.push(format!("{}: connection failed", device.name));
                     }
                 }
             },
-            Err(e) => {
-                eprintln!("[/set-brightness-all]   Connection error: bulb '{}' at {} - {}",
-                    device.name, device.host, e);
-                errors.push(format!("{}: connection failed", device.name));
-            }
+            DeviceType::Dimmer => {
+                match tokio::net::TcpStream::connect(&device.host).await {
+                    Ok(mut stream) => {
+                        match crate::magic_home::set_brightness(&mut stream, brightness as u8).await {
+                            Ok(_) => {
+                                eprintln!("[/set-brightness-all]   Success: dimmer '{}' at {} -> brightness {}",
+                                    device.name, device.host, brightness);
+
+                                let is_on = if let Some(DeviceState::Dimmer { is_on, .. }) =
+                                    config.state_cache.lock().await.get(&device.host) {
+                                    *is_on
+                                } else {
+                                    true
+                                };
+                                config.state_cache.lock().await.insert(
+                                    device.host.clone(),
+                                    DeviceState::Dimmer { is_on, brightness }
+                                );
+                            },
+                            Err(e) => {
+                                eprintln!("[/set-brightness-all]   Error: dimmer '{}' at {} - {}",
+                                    device.name, device.host, e);
+                                errors.push(format!("{}: {}", device.name, e));
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("[/set-brightness-all]   Connection error: dimmer '{}' at {} - {}",
+                            device.name, device.host, e);
+                        errors.push(format!("{}: connection failed", device.name));
+                    }
+                }
+            },
+            DeviceType::Plug => {},
         }
     }
 
     if errors.is_empty() {
-        eprintln!("[/set-brightness-all] Complete: all bulbs succeeded");
+        eprintln!("[/set-brightness-all] Complete: all devices succeeded");
         Ok(())
     } else {
-        eprintln!("[/set-brightness-all] Complete: {} bulb(s) failed", errors.len());
+        eprintln!("[/set-brightness-all] Complete: {} device(s) failed", errors.len());
         Err(format!("Errors: {}", errors.join(", ")))
     }
 }
@@ -1076,14 +1308,21 @@ async fn set_color_all(
     brightness: u32,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
+    let locked = config.locked_devices.lock().await;
 
     eprintln!("[/set-color-all] Request: color_temp={}, hue={}, saturation={}, brightness={} for bulbs only",
         color_temp, hue, saturation, brightness);
 
     for device in &config.devices {
-        // Skip plugs - color only affects bulbs
-        if device.is_plug {
-            eprintln!("[/set-color-all]   Skipping plug '{}'", device.name);
+        // Skip plugs and dimmers - color only affects bulbs
+        if device.device_type != DeviceType::Bulb {
+            eprintln!("[/set-color-all]   Skipping {} '{}'", device.device_type.as_str(), device.name);
+            continue;
+        }
+
+        // Skip locked devices
+        if locked.contains(&device.host) {
+            eprintln!("[/set-color-all]   Skipping locked device '{}'", device.name);
             continue;
         }
 
@@ -1189,30 +1428,39 @@ async fn handle_request(
             let params = parse_form_data(&body_str);
 
             let host = params.get("host").map(|s| s.as_str()).unwrap_or("");
-            let is_plug = params.get("is_plug").map(|s| s == "true").unwrap_or(false);
+            let device_type = params.get("device_type").map(|s| s.as_str()).unwrap_or("bulb");
             let action = params.get("action").map(|s| s.as_str()).unwrap_or("");
 
-            let device_type = if is_plug { "plug" } else { "bulb" };
             eprintln!("[/control] Request: {} {} at {}", action, device_type, host);
 
             let on = action == "on";
 
-            match control_device(host, is_plug, on).await {
+            match control_device(host, device_type, on).await {
                 Ok(_) => {
                     eprintln!("[/control] Success: {} {} at {}", action, device_type, host);
 
                     // Update cache with new state
-                    let new_state = if is_plug {
-                        DeviceState::Plug { is_on: on }
-                    } else {
-                        // For bulbs, preserve brightness if cached, otherwise use 0
-                        let brightness = if let Some(DeviceState::Bulb { brightness, .. }) =
-                            config.state_cache.lock().await.get(host) {
-                            *brightness
-                        } else {
-                            0
-                        };
-                        DeviceState::Bulb { is_on: on, brightness }
+                    let new_state = match device_type {
+                        "plug" => DeviceState::Plug { is_on: on },
+                        "dimmer" => {
+                            let brightness = if let Some(DeviceState::Dimmer { brightness, .. }) =
+                                config.state_cache.lock().await.get(host) {
+                                *brightness
+                            } else {
+                                0
+                            };
+                            DeviceState::Dimmer { is_on: on, brightness }
+                        },
+                        _ => {
+                            // bulb
+                            let brightness = if let Some(DeviceState::Bulb { brightness, .. }) =
+                                config.state_cache.lock().await.get(host) {
+                                *brightness
+                            } else {
+                                0
+                            };
+                            DeviceState::Bulb { is_on: on, brightness }
+                        },
                     };
                     config.state_cache.lock().await.insert(host.to_string(), new_state);
 
@@ -1239,32 +1487,48 @@ async fn handle_request(
             let action = params.get("action").map(|s| s.as_str()).unwrap_or("");
             let on = action == "on";
 
-            eprintln!("[/control-all] Request: {} all devices ({} total)", action, config.devices.len());
+            let locked = config.locked_devices.lock().await;
+            eprintln!("[/control-all] Request: {} all devices ({} total, {} locked)", action, config.devices.len(), locked.len());
 
             let mut errors = Vec::new();
             for device in &config.devices {
-                let device_type = if device.is_plug { "plug" } else { "bulb" };
-                match control_device(&device.host, device.is_plug, on).await {
+                // Skip locked devices
+                if locked.contains(&device.host) {
+                    eprintln!("[/control-all]   Skipping locked device '{}' at {}", device.name, device.host);
+                    continue;
+                }
+
+                let device_type_str = device.device_type.as_str();
+                match control_device(&device.host, device_type_str, on).await {
                     Ok(_) => {
-                        eprintln!("[/control-all]   Success: {} {} '{}' at {}", action, device_type, device.name, device.host);
+                        eprintln!("[/control-all]   Success: {} {} '{}' at {}", action, device_type_str, device.name, device.host);
 
                         // Update cache with new state
-                        let new_state = if device.is_plug {
-                            DeviceState::Plug { is_on: on }
-                        } else {
-                            // For bulbs, preserve brightness if cached, otherwise use 0
-                            let brightness = if let Some(DeviceState::Bulb { brightness, .. }) =
-                                config.state_cache.lock().await.get(&device.host) {
-                                *brightness
-                            } else {
-                                0
-                            };
-                            DeviceState::Bulb { is_on: on, brightness }
+                        let new_state = match device.device_type {
+                            DeviceType::Plug => DeviceState::Plug { is_on: on },
+                            DeviceType::Dimmer => {
+                                let brightness = if let Some(DeviceState::Dimmer { brightness, .. }) =
+                                    config.state_cache.lock().await.get(&device.host) {
+                                    *brightness
+                                } else {
+                                    0
+                                };
+                                DeviceState::Dimmer { is_on: on, brightness }
+                            },
+                            DeviceType::Bulb => {
+                                let brightness = if let Some(DeviceState::Bulb { brightness, .. }) =
+                                    config.state_cache.lock().await.get(&device.host) {
+                                    *brightness
+                                } else {
+                                    0
+                                };
+                                DeviceState::Bulb { is_on: on, brightness }
+                            },
                         };
                         config.state_cache.lock().await.insert(device.host.clone(), new_state);
                     },
                     Err(e) => {
-                        eprintln!("[/control-all]   Error: {} {} '{}' at {} - {}", action, device_type, device.name, device.host, e);
+                        eprintln!("[/control-all]   Error: {} {} '{}' at {} - {}", action, device_type_str, device.name, device.host, e);
                         errors.push(format!("{}: {}", device.name, e));
                     }
                 }
@@ -1380,6 +1644,53 @@ async fn handle_request(
                 .unwrap())
         }
 
+        (&Method::POST, "/toggle-lock") => {
+            let body = req.collect().await?.to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            let params = parse_form_data(&body_str);
+
+            let host = params.get("host").map(|s| s.as_str()).unwrap_or("");
+            let mut locked = config.locked_devices.lock().await;
+
+            let is_locked = if locked.contains(host) {
+                locked.remove(host);
+                eprintln!("[/toggle-lock] Unlocked device at {}", host);
+                false
+            } else {
+                locked.insert(host.to_string());
+                eprintln!("[/toggle-lock] Locked device at {}", host);
+                true
+            };
+
+            let json = format!(r#"{{"locked":{}}}"#, is_locked);
+            Ok(Response::builder()
+                .status(200)
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(json)))
+                .unwrap())
+        }
+
+        (&Method::GET, "/get-locks") => {
+            let locked = config.locked_devices.lock().await;
+            let hosts: Vec<&String> = locked.iter().collect();
+
+            match serde_json::to_string(&hosts) {
+                Ok(json) => {
+                    Ok(Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(json)))
+                        .unwrap())
+                },
+                Err(e) => {
+                    Ok(Response::builder()
+                        .status(500)
+                        .body(Full::new(Bytes::from(format!("JSON error: {}", e))))
+                        .unwrap())
+                }
+            }
+        }
+
         (&Method::POST, "/sunset-toggle") => {
             let body = req.collect().await?.to_bytes();
             let body_str = String::from_utf8_lossy(&body);
@@ -1461,8 +1772,8 @@ async fn handle_request(
     }
 }
 
-pub async fn run(port: u16, bulbs: &str, plugs: &str) -> anyhow::Result<()> {
-    let config = Arc::new(DashboardConfig::new(bulbs, plugs));
+pub async fn run(port: u16, bulbs: &str, plugs: &str, dimmers: &str) -> anyhow::Result<()> {
+    let config = Arc::new(DashboardConfig::new(bulbs, plugs, dimmers));
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = TcpListener::bind(addr).await?;
@@ -1470,8 +1781,7 @@ pub async fn run(port: u16, bulbs: &str, plugs: &str) -> anyhow::Result<()> {
     eprintln!("Dashboard: http://localhost:{}/", port);
     eprintln!("Devices:");
     for device in &config.devices {
-        let device_type = if device.is_plug { "plug" } else { "bulb" };
-        eprintln!("  - {} ({}) @ {}", device.name, device_type, device.host);
+        eprintln!("  - {} ({}) @ {}", device.name, device.device_type.as_str(), device.host);
     }
 
     // Fetch initial device states in the background
@@ -1479,7 +1789,7 @@ pub async fn run(port: u16, bulbs: &str, plugs: &str) -> anyhow::Result<()> {
     tokio::spawn(async move {
         eprintln!("Fetching initial device states in background...");
         for device in &config_for_fetch.devices {
-            match fetch_device_state(&device.host, device.is_plug).await {
+            match fetch_device_state(&device.host, &device.device_type).await {
                 Ok(state) => {
                     eprintln!("  - '{}': {:?}", device.name, state);
                     config_for_fetch.state_cache.lock().await.insert(device.host.clone(), state);

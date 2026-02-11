@@ -63,6 +63,9 @@ enum Commands {
 
         #[arg(long, default_value = "")]
         plugs: String,
+
+        #[arg(long, default_value = "")]
+        dimmers: String,
     },
 }
 
@@ -111,8 +114,8 @@ async fn main() -> anyhow::Result<()> {
 
             return Ok(())
         },
-        Commands::Dashboard { port, bulbs, plugs } => {
-            kasa::dashboard::run(port, &bulbs, &plugs).await?;
+        Commands::Dashboard { port, bulbs, plugs, dimmers } => {
+            kasa::dashboard::run(port, &bulbs, &plugs, &dimmers).await?;
             return Ok(())
         },
         _ => {}
@@ -150,7 +153,7 @@ async fn main() -> anyhow::Result<()> {
                     continue
                 },
 
-                Commands::Dashboard { port: _, bulbs: _, plugs: _ } => {
+                Commands::Dashboard { port: _, bulbs: _, plugs: _, dimmers: _ } => {
                     continue
                 }
             };
@@ -219,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
                     continue
                 },
 
-                Commands::Dashboard { port: _, bulbs: _, plugs: _ } => {
+                Commands::Dashboard { port: _, bulbs: _, plugs: _, dimmers: _ } => {
                     continue
                 }
             };
