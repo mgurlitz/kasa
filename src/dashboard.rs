@@ -219,16 +219,13 @@ impl DashboardConfig {
             }
         }
 
-        // Collect all device hosts for initial selection
-        let all_hosts: HashSet<String> = devices.iter().map(|d| d.host.clone()).collect();
-
         DashboardConfig {
             devices,
             state_cache: Arc::new(Mutex::new(HashMap::new())),
             sunset_enabled: Arc::new(Mutex::new(false)),
             sunset_task: Arc::new(Mutex::new(None)),
             locked_devices: Arc::new(Mutex::new(HashSet::new())),
-            selected_devices: Arc::new(Mutex::new(all_hosts)),
+            selected_devices: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -674,8 +671,8 @@ fn format_html(config: &DashboardConfig) -> String {
         let device_type_param = device.device_type.as_str();
         device_cards.push_str(&format!(
             r#"
-            <div class="device-card selected" data-host="{host}" data-device-type="{dtype}">
-                <button class="btn-select selected" onclick="toggleSelect('{host}')" data-select-btn>Select</button>
+            <div class="device-card" data-host="{host}" data-device-type="{dtype}">
+                <button class="btn-select" onclick="toggleSelect('{host}')" data-select-btn>Select</button>
                 <button class="btn-lock" onclick="toggleLock('{host}')" data-lock-btn>Lock</button>
                 <div class="lock-badge" data-lock-badge>Locked</div>
                 <div class="device-type">{display}</div>
@@ -842,6 +839,7 @@ fn format_html(config: &DashboardConfig) -> String {
         let lockedHosts = new Set();
         let selectedHosts = new Set();
         let timelineUpdateInterval = null;
+        let sunsetEnabled = false;
 
         function updateDeviceState(host, state) {{
             const deviceCard = document.querySelector(`[data-host="${{host}}"]`);
@@ -915,6 +913,8 @@ fn format_html(config: &DashboardConfig) -> String {
                     const hosts = await resp.json();
                     selectedHosts = new Set(hosts);
                     updateSelectDisplay();
+                    // Update sunset display in case we need to show/hide timeline
+                    updateSunsetDisplay(sunsetEnabled);
                 }}
             }} catch (e) {{
                 console.error('Error fetching selection status:', e);
@@ -957,6 +957,8 @@ fn format_html(config: &DashboardConfig) -> String {
                         selectedHosts.delete(host);
                     }}
                     updateSelectDisplay();
+                    // Refresh sunset display to show/hide timeline based on selection
+                    updateSunsetDisplay(sunsetEnabled);
                 }}
             }} catch (e) {{
                 console.error('Error toggling selection:', e);
@@ -1074,11 +1076,12 @@ fn format_html(config: &DashboardConfig) -> String {
                     statusEl.textContent = `All devices ${{action.toUpperCase()}} sent successfully`;
                     statusEl.className = 'status success';
 
-                    // Update all selected device state displays
+                    // Update device state displays (all if none selected, otherwise only selected)
                     const isOn = action === 'on';
+                    const allSelected = selectedHosts.size === 0;
                     document.querySelectorAll('.device-card').forEach(card => {{
                         const host = card.dataset.host;
-                        if (!selectedHosts.has(host)) return;
+                        if (!allSelected && !selectedHosts.has(host)) return;
                         const stateDisplay = card.querySelector('[data-state-display]');
                         if (stateDisplay) {{
                             const currentText = stateDisplay.textContent;
@@ -1142,10 +1145,11 @@ fn format_html(config: &DashboardConfig) -> String {
                     statusEl.textContent = `Brightness set to ${{brightness}}%`;
                     statusEl.className = 'status success';
 
-                    // Update brightness in bulb/dimmer state displays (only selected devices)
+                    // Update brightness in bulb/dimmer state displays (all if none selected, otherwise only selected)
+                    const allSelected = selectedHosts.size === 0;
                     document.querySelectorAll('.device-card').forEach(card => {{
                         const host = card.dataset.host;
-                        if (!selectedHosts.has(host)) return;
+                        if (!allSelected && !selectedHosts.has(host)) return;
                         const dtype = card.dataset.deviceType;
                         if (dtype === 'plug') return;
                         const stateDisplay = card.querySelector('[data-state-display]');
@@ -1216,10 +1220,11 @@ fn format_html(config: &DashboardConfig) -> String {
                     slider.value = brightness;
                     updateBrightnessDisplay(brightness);
 
-                    // Update brightness in bulb state displays (only selected bulbs)
+                    // Update brightness in bulb state displays (all if none selected, otherwise only selected bulbs)
+                    const allSelected = selectedHosts.size === 0;
                     document.querySelectorAll('.device-card').forEach(card => {{
                         const host = card.dataset.host;
-                        if (!selectedHosts.has(host)) return;
+                        if (!allSelected && !selectedHosts.has(host)) return;
                         const dtype = card.dataset.deviceType;
                         if (dtype !== 'bulb') return;
                         const stateDisplay = card.querySelector('[data-state-display]');
@@ -1256,6 +1261,7 @@ fn format_html(config: &DashboardConfig) -> String {
                 const resp = await fetch('/sunset-status');
                 if (resp.ok) {{
                     const data = await resp.json();
+                    sunsetEnabled = data.enabled;
                     updateSunsetDisplay(data.enabled);
                 }} else {{
                     console.error('Failed to fetch sunset status:', resp.statusText);
@@ -1266,15 +1272,24 @@ fn format_html(config: &DashboardConfig) -> String {
         }}
 
         function updateSunsetDisplay(enabled) {{
+            sunsetEnabled = enabled;
             const sunsetOnBtn = document.getElementById('sunsetOnBtn');
             const sunsetOffBtn = document.getElementById('sunsetOffBtn');
             const manualControls = document.getElementById('manualBrightnessControls');
+            const presetButtons = document.querySelector('.preset-buttons');
+            const colorPresets = document.querySelector('.color-presets');
             const timeline = document.getElementById('sunsetTimeline');
 
-            if (enabled) {{
+            // Check if any devices are selected
+            const hasSelection = selectedHosts.size > 0;
+
+            if (enabled && !hasSelection) {{
+                // Sunset mode ON, no devices selected -> show timeline
                 sunsetOnBtn.style.display = 'none';
                 sunsetOffBtn.style.display = 'block';
                 manualControls.style.display = 'none';
+                presetButtons.style.display = 'none';
+                colorPresets.style.display = 'none';
                 timeline.classList.add('active');
                 fetchAndDrawTimeline();
 
@@ -1284,9 +1299,17 @@ fn format_html(config: &DashboardConfig) -> String {
                 }}
                 timelineUpdateInterval = setInterval(fetchAndDrawTimeline, 60000);
             }} else {{
-                sunsetOnBtn.style.display = 'block';
-                sunsetOffBtn.style.display = 'none';
+                // Either sunset OFF, or sunset ON with selections -> show manual controls
+                if (enabled) {{
+                    sunsetOnBtn.style.display = 'none';
+                    sunsetOffBtn.style.display = 'block';
+                }} else {{
+                    sunsetOnBtn.style.display = 'block';
+                    sunsetOffBtn.style.display = 'none';
+                }}
                 manualControls.style.display = 'flex';
+                presetButtons.style.display = 'flex';
+                colorPresets.style.display = 'block';
                 timeline.classList.remove('active');
 
                 // Stop timeline updates
@@ -1507,8 +1530,10 @@ async fn set_brightness_all(
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     let selected = config.selected_devices.lock().await;
+    let all_selected = selected.is_empty();
 
-    eprintln!("[/set-brightness-all] Request: brightness={} for bulbs and dimmers", brightness);
+    eprintln!("[/set-brightness-all] Request: brightness={} for bulbs and dimmers (all_selected={})",
+        brightness, all_selected);
 
     for device in &config.devices {
         // Skip plugs - brightness only affects bulbs and dimmers
@@ -1517,8 +1542,8 @@ async fn set_brightness_all(
             continue;
         }
 
-        // Skip unselected devices
-        if !selected.contains(&device.host) {
+        // Skip unselected devices (unless no devices are selected, then affect all)
+        if !all_selected && !selected.contains(&device.host) {
             eprintln!("[/set-brightness-all]   Skipping unselected device '{}'", device.name);
             continue;
         }
@@ -1623,9 +1648,10 @@ async fn set_color_all(
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     let selected = config.selected_devices.lock().await;
+    let all_selected = selected.is_empty();
 
-    eprintln!("[/set-color-all] Request: color_temp={}, hue={}, saturation={}, brightness={} for bulbs only",
-        color_temp, hue, saturation, brightness);
+    eprintln!("[/set-color-all] Request: color_temp={}, hue={}, saturation={}, brightness={} for bulbs only (all_selected={})",
+        color_temp, hue, saturation, brightness, all_selected);
 
     for device in &config.devices {
         // Skip plugs and dimmers - color only affects bulbs
@@ -1634,8 +1660,8 @@ async fn set_color_all(
             continue;
         }
 
-        // Skip unselected devices
-        if !selected.contains(&device.host) {
+        // Skip unselected devices (unless no devices are selected, then affect all)
+        if !all_selected && !selected.contains(&device.host) {
             eprintln!("[/set-color-all]   Skipping unselected device '{}'", device.name);
             continue;
         }
@@ -1802,12 +1828,14 @@ async fn handle_request(
             let on = action == "on";
 
             let selected = config.selected_devices.lock().await;
-            eprintln!("[/control-all] Request: {} all devices ({} total, {} selected)", action, config.devices.len(), selected.len());
+            let all_selected = selected.is_empty();
+            eprintln!("[/control-all] Request: {} all devices ({} total, {} selected, all_selected={})",
+                action, config.devices.len(), selected.len(), all_selected);
 
             let mut errors = Vec::new();
             for device in &config.devices {
-                // Skip unselected devices
-                if !selected.contains(&device.host) {
+                // Skip unselected devices (unless no devices are selected, then affect all)
+                if !all_selected && !selected.contains(&device.host) {
                     eprintln!("[/control-all]   Skipping unselected device '{}' at {}", device.name, device.host);
                     continue;
                 }
