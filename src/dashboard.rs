@@ -173,6 +173,7 @@ pub struct DashboardConfig {
     pub sunset_enabled: Arc<Mutex<bool>>,
     pub sunset_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     pub locked_devices: Arc<Mutex<HashSet<String>>>,
+    pub selected_devices: Arc<Mutex<HashSet<String>>>,
 }
 
 impl DashboardConfig {
@@ -218,12 +219,16 @@ impl DashboardConfig {
             }
         }
 
+        // Collect all device hosts for initial selection
+        let all_hosts: HashSet<String> = devices.iter().map(|d| d.host.clone()).collect();
+
         DashboardConfig {
             devices,
             state_cache: Arc::new(Mutex::new(HashMap::new())),
             sunset_enabled: Arc::new(Mutex::new(false)),
             sunset_task: Arc::new(Mutex::new(None)),
             locked_devices: Arc::new(Mutex::new(HashSet::new())),
+            selected_devices: Arc::new(Mutex::new(all_hosts)),
         }
     }
 }
@@ -315,7 +320,7 @@ fn format_html(config: &DashboardConfig) -> String {
         .btn-lock {
             position: absolute;
             top: 8px;
-            left: 8px;
+            left: 60px;
             padding: 4px 8px;
             font-size: 0.7em;
             background: #555;
@@ -334,6 +339,28 @@ fn format_html(config: &DashboardConfig) -> String {
         }
         .device-card.locked .lock-badge {
             display: block;
+        }
+        .btn-select {
+            position: absolute;
+            top: 8px;
+            left: 8px;
+            padding: 4px 8px;
+            font-size: 0.7em;
+            background: #555;
+            color: #ccc;
+            border-radius: 6px;
+        }
+        .btn-select.selected {
+            background: #4CAF50;
+            color: #fff;
+        }
+        .device-card.selected {
+            border-color: #4CAF50;
+        }
+        .device-card.locked.selected {
+            border-color: #4CAF50;
+            border-left-color: #FF9800;
+            border-left-width: 4px;
         }
         .all-controls {
             background: #3a3a6e;
@@ -565,7 +592,8 @@ fn format_html(config: &DashboardConfig) -> String {
         let device_type_param = device.device_type.as_str();
         device_cards.push_str(&format!(
             r#"
-            <div class="device-card" data-host="{host}" data-device-type="{dtype}">
+            <div class="device-card selected" data-host="{host}" data-device-type="{dtype}">
+                <button class="btn-select selected" onclick="toggleSelect('{host}')" data-select-btn>Select</button>
                 <button class="btn-lock" onclick="toggleLock('{host}')" data-lock-btn>Lock</button>
                 <div class="lock-badge" data-lock-badge>Locked</div>
                 <div class="device-type">{display}</div>
@@ -704,6 +732,7 @@ fn format_html(config: &DashboardConfig) -> String {
 
     <script>
         let lockedHosts = new Set();
+        let selectedHosts = new Set();
 
         function updateDeviceState(host, state) {{
             const deviceCard = document.querySelector(`[data-host="${{host}}"]`);
@@ -743,6 +772,20 @@ fn format_html(config: &DashboardConfig) -> String {
             }});
         }}
 
+        function updateSelectDisplay() {{
+            document.querySelectorAll('.device-card').forEach(card => {{
+                const host = card.dataset.host;
+                const selectBtn = card.querySelector('[data-select-btn]');
+                if (selectedHosts.has(host)) {{
+                    card.classList.add('selected');
+                    if (selectBtn) selectBtn.classList.add('selected');
+                }} else {{
+                    card.classList.remove('selected');
+                    if (selectBtn) selectBtn.classList.remove('selected');
+                }}
+            }});
+        }}
+
         async function fetchLockStatus() {{
             try {{
                 const resp = await fetch('/get-locks');
@@ -753,6 +796,19 @@ fn format_html(config: &DashboardConfig) -> String {
                 }}
             }} catch (e) {{
                 console.error('Error fetching lock status:', e);
+            }}
+        }}
+
+        async function fetchSelectStatus() {{
+            try {{
+                const resp = await fetch('/get-selections');
+                if (resp.ok) {{
+                    const hosts = await resp.json();
+                    selectedHosts = new Set(hosts);
+                    updateSelectDisplay();
+                }}
+            }} catch (e) {{
+                console.error('Error fetching selection status:', e);
             }}
         }}
 
@@ -777,6 +833,27 @@ fn format_html(config: &DashboardConfig) -> String {
             }}
         }}
 
+        async function toggleSelect(host) {{
+            try {{
+                const resp = await fetch('/toggle-select', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body: `host=${{encodeURIComponent(host)}}`
+                }});
+                if (resp.ok) {{
+                    const data = await resp.json();
+                    if (data.selected) {{
+                        selectedHosts.add(host);
+                    }} else {{
+                        selectedHosts.delete(host);
+                    }}
+                    updateSelectDisplay();
+                }}
+            }} catch (e) {{
+                console.error('Error toggling selection:', e);
+            }}
+        }}
+
         async function fetchStates() {{
             try {{
                 const resp = await fetch('/get-states');
@@ -793,11 +870,12 @@ fn format_html(config: &DashboardConfig) -> String {
             }}
         }}
 
-        // Fetch states, sunset status, and lock status on page load
+        // Fetch states, sunset status, lock status, and selection status on page load
         window.addEventListener('DOMContentLoaded', () => {{
             fetchStates();
             fetchSunsetStatus();
             fetchLockStatus();
+            fetchSelectStatus();
         }});
 
         async function control(buttonEl, host, deviceType, action) {{
@@ -887,11 +965,11 @@ fn format_html(config: &DashboardConfig) -> String {
                     statusEl.textContent = `All devices ${{action.toUpperCase()}} sent successfully`;
                     statusEl.className = 'status success';
 
-                    // Update all unlocked device state displays
+                    // Update all selected device state displays
                     const isOn = action === 'on';
                     document.querySelectorAll('.device-card').forEach(card => {{
                         const host = card.dataset.host;
-                        if (lockedHosts.has(host)) return;
+                        if (!selectedHosts.has(host)) return;
                         const stateDisplay = card.querySelector('[data-state-display]');
                         if (stateDisplay) {{
                             const currentText = stateDisplay.textContent;
@@ -955,10 +1033,10 @@ fn format_html(config: &DashboardConfig) -> String {
                     statusEl.textContent = `Brightness set to ${{brightness}}%`;
                     statusEl.className = 'status success';
 
-                    // Update brightness in bulb/dimmer state displays (skip locked)
+                    // Update brightness in bulb/dimmer state displays (only selected devices)
                     document.querySelectorAll('.device-card').forEach(card => {{
                         const host = card.dataset.host;
-                        if (lockedHosts.has(host)) return;
+                        if (!selectedHosts.has(host)) return;
                         const dtype = card.dataset.deviceType;
                         if (dtype === 'plug') return;
                         const stateDisplay = card.querySelector('[data-state-display]');
@@ -1029,10 +1107,10 @@ fn format_html(config: &DashboardConfig) -> String {
                     slider.value = brightness;
                     updateBrightnessDisplay(brightness);
 
-                    // Update brightness in bulb state displays (skip locked and non-bulbs)
+                    // Update brightness in bulb state displays (only selected bulbs)
                     document.querySelectorAll('.device-card').forEach(card => {{
                         const host = card.dataset.host;
-                        if (lockedHosts.has(host)) return;
+                        if (!selectedHosts.has(host)) return;
                         const dtype = card.dataset.deviceType;
                         if (dtype !== 'bulb') return;
                         const stateDisplay = card.querySelector('[data-state-display]');
@@ -1192,7 +1270,7 @@ async fn set_brightness_all(
     brightness: u32,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
-    let locked = config.locked_devices.lock().await;
+    let selected = config.selected_devices.lock().await;
 
     eprintln!("[/set-brightness-all] Request: brightness={} for bulbs and dimmers", brightness);
 
@@ -1203,9 +1281,9 @@ async fn set_brightness_all(
             continue;
         }
 
-        // Skip locked devices
-        if locked.contains(&device.host) {
-            eprintln!("[/set-brightness-all]   Skipping locked device '{}'", device.name);
+        // Skip unselected devices
+        if !selected.contains(&device.host) {
+            eprintln!("[/set-brightness-all]   Skipping unselected device '{}'", device.name);
             continue;
         }
 
@@ -1308,7 +1386,7 @@ async fn set_color_all(
     brightness: u32,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
-    let locked = config.locked_devices.lock().await;
+    let selected = config.selected_devices.lock().await;
 
     eprintln!("[/set-color-all] Request: color_temp={}, hue={}, saturation={}, brightness={} for bulbs only",
         color_temp, hue, saturation, brightness);
@@ -1320,9 +1398,9 @@ async fn set_color_all(
             continue;
         }
 
-        // Skip locked devices
-        if locked.contains(&device.host) {
-            eprintln!("[/set-color-all]   Skipping locked device '{}'", device.name);
+        // Skip unselected devices
+        if !selected.contains(&device.host) {
+            eprintln!("[/set-color-all]   Skipping unselected device '{}'", device.name);
             continue;
         }
 
@@ -1487,14 +1565,14 @@ async fn handle_request(
             let action = params.get("action").map(|s| s.as_str()).unwrap_or("");
             let on = action == "on";
 
-            let locked = config.locked_devices.lock().await;
-            eprintln!("[/control-all] Request: {} all devices ({} total, {} locked)", action, config.devices.len(), locked.len());
+            let selected = config.selected_devices.lock().await;
+            eprintln!("[/control-all] Request: {} all devices ({} total, {} selected)", action, config.devices.len(), selected.len());
 
             let mut errors = Vec::new();
             for device in &config.devices {
-                // Skip locked devices
-                if locked.contains(&device.host) {
-                    eprintln!("[/control-all]   Skipping locked device '{}' at {}", device.name, device.host);
+                // Skip unselected devices
+                if !selected.contains(&device.host) {
+                    eprintln!("[/control-all]   Skipping unselected device '{}' at {}", device.name, device.host);
                     continue;
                 }
 
@@ -1673,6 +1751,53 @@ async fn handle_request(
         (&Method::GET, "/get-locks") => {
             let locked = config.locked_devices.lock().await;
             let hosts: Vec<&String> = locked.iter().collect();
+
+            match serde_json::to_string(&hosts) {
+                Ok(json) => {
+                    Ok(Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(json)))
+                        .unwrap())
+                },
+                Err(e) => {
+                    Ok(Response::builder()
+                        .status(500)
+                        .body(Full::new(Bytes::from(format!("JSON error: {}", e))))
+                        .unwrap())
+                }
+            }
+        }
+
+        (&Method::POST, "/toggle-select") => {
+            let body = req.collect().await?.to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            let params = parse_form_data(&body_str);
+
+            let host = params.get("host").map(|s| s.as_str()).unwrap_or("");
+            let mut selected = config.selected_devices.lock().await;
+
+            let is_selected = if selected.contains(host) {
+                selected.remove(host);
+                eprintln!("[/toggle-select] Deselected device at {}", host);
+                false
+            } else {
+                selected.insert(host.to_string());
+                eprintln!("[/toggle-select] Selected device at {}", host);
+                true
+            };
+
+            let json = format!(r#"{{"selected":{}}}"#, is_selected);
+            Ok(Response::builder()
+                .status(200)
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(json)))
+                .unwrap())
+        }
+
+        (&Method::GET, "/get-selections") => {
+            let selected = config.selected_devices.lock().await;
+            let hosts: Vec<&String> = selected.iter().collect();
 
             match serde_json::to_string(&hosts) {
                 Ok(json) => {
