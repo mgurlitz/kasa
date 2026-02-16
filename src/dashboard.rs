@@ -584,6 +584,88 @@ fn format_html(config: &DashboardConfig) -> String {
             background: #FF6F00;
             color: white;
         }
+        .sunset-timeline {
+            display: none;
+            padding: 15px 20px;
+            background: linear-gradient(to bottom, #1a1a2e 0%, #2a2a4e 100%);
+            border-radius: 12px;
+            border: 2px solid #FF9800;
+        }
+        .sunset-timeline.active {
+            display: block;
+        }
+        .timeline-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 15px;
+        }
+        .timeline-title {
+            font-size: 0.9em;
+            color: #FF9800;
+            font-weight: 600;
+        }
+        .timeline-current {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .timeline-icon {
+            font-size: 1.5em;
+        }
+        .timeline-stats {
+            text-align: right;
+        }
+        .timeline-brightness {
+            font-size: 1.3em;
+            font-weight: bold;
+            color: #FF9800;
+        }
+        .timeline-time {
+            font-size: 0.8em;
+            color: #aaa;
+        }
+        .timeline-graph {
+            position: relative;
+            height: 120px;
+            background: rgba(0, 0, 0, 0.3);
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        .timeline-svg {
+            width: 100%;
+            height: 100%;
+        }
+        .timeline-curve {
+            fill: none;
+            stroke: #FF9800;
+            stroke-width: 2;
+        }
+        .timeline-fill {
+            fill: rgba(255, 152, 0, 0.2);
+        }
+        .timeline-marker {
+            fill: #4CAF50;
+            stroke: #fff;
+            stroke-width: 2;
+        }
+        .timeline-grid-line {
+            stroke: rgba(255, 255, 255, 0.1);
+            stroke-width: 1;
+        }
+        .timeline-label {
+            fill: #888;
+            font-size: 10px;
+            font-family: system-ui, sans-serif;
+        }
+        .timeline-marker-line {
+            stroke: #4CAF50;
+            stroke-width: 1;
+            stroke-dasharray: 4 2;
+        }
+        .timeline-sun-marker {
+            filter: drop-shadow(0 0 2px rgba(255, 152, 0, 0.5));
+        }
     "#;
 
     let mut device_cards = String::new();
@@ -648,7 +730,7 @@ fn format_html(config: &DashboardConfig) -> String {
                 </button>
             </div>
             <div class="slider-section">
-                <div class="brightness-controls">
+                <div class="brightness-controls" id="manualBrightnessControls">
                     <h3>Brightness</h3>
                     <div class="slider-container">
                         <div class="slider-wrapper">
@@ -664,6 +746,32 @@ fn format_html(config: &DashboardConfig) -> String {
                             >
                             <span id="brightnessValue" class="brightness-value">50%</span>
                         </div>
+                    </div>
+                </div>
+                <div class="sunset-timeline" id="sunsetTimeline">
+                    <div class="timeline-header">
+                        <div class="timeline-title">🌅 SUNSET MODE ACTIVE</div>
+                        <div class="timeline-current">
+                            <div class="timeline-stats">
+                                <div class="timeline-brightness" id="timelineBrightness">---%</div>
+                                <div class="timeline-time" id="timelineTime">--:--</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="timeline-graph">
+                        <svg class="timeline-svg" id="timelineSvg" viewBox="0 0 800 120" preserveAspectRatio="none">
+                            <!-- Grid lines -->
+                            <line class="timeline-grid-line" x1="0" y1="30" x2="800" y2="30"/>
+                            <line class="timeline-grid-line" x1="0" y1="60" x2="800" y2="60"/>
+                            <line class="timeline-grid-line" x1="0" y1="90" x2="800" y2="90"/>
+                            <!-- Time labels -->
+                            <text class="timeline-label" x="5" y="115">00:00</text>
+                            <text class="timeline-label" x="200" y="115">06:00</text>
+                            <text class="timeline-label" x="400" y="115">12:00</text>
+                            <text class="timeline-label" x="600" y="115">18:00</text>
+                            <text class="timeline-label" x="795" y="115" text-anchor="end">24:00</text>
+                            <!-- Brightness curve will be added by JavaScript -->
+                        </svg>
                     </div>
                 </div>
                 <div class="preset-buttons">
@@ -733,6 +841,7 @@ fn format_html(config: &DashboardConfig) -> String {
     <script>
         let lockedHosts = new Set();
         let selectedHosts = new Set();
+        let timelineUpdateInterval = null;
 
         function updateDeviceState(host, state) {{
             const deviceCard = document.querySelector(`[data-host="${{host}}"]`);
@@ -1159,14 +1268,141 @@ fn format_html(config: &DashboardConfig) -> String {
         function updateSunsetDisplay(enabled) {{
             const sunsetOnBtn = document.getElementById('sunsetOnBtn');
             const sunsetOffBtn = document.getElementById('sunsetOffBtn');
+            const manualControls = document.getElementById('manualBrightnessControls');
+            const timeline = document.getElementById('sunsetTimeline');
 
             if (enabled) {{
                 sunsetOnBtn.style.display = 'none';
                 sunsetOffBtn.style.display = 'block';
+                manualControls.style.display = 'none';
+                timeline.classList.add('active');
+                fetchAndDrawTimeline();
+
+                // Update timeline every minute
+                if (timelineUpdateInterval) {{
+                    clearInterval(timelineUpdateInterval);
+                }}
+                timelineUpdateInterval = setInterval(fetchAndDrawTimeline, 60000);
             }} else {{
                 sunsetOnBtn.style.display = 'block';
                 sunsetOffBtn.style.display = 'none';
+                manualControls.style.display = 'flex';
+                timeline.classList.remove('active');
+
+                // Stop timeline updates
+                if (timelineUpdateInterval) {{
+                    clearInterval(timelineUpdateInterval);
+                    timelineUpdateInterval = null;
+                }}
             }}
+        }}
+
+        async function fetchAndDrawTimeline() {{
+            try {{
+                const resp = await fetch('/sunset-timeline');
+                if (resp.ok) {{
+                    const data = await resp.json();
+                    drawTimeline(data);
+                }} else {{
+                    console.error('Failed to fetch timeline:', resp.statusText);
+                }}
+            }} catch (e) {{
+                console.error('Error fetching timeline:', e);
+            }}
+        }}
+
+        function drawTimeline(data) {{
+            const svg = document.getElementById('timelineSvg');
+            const width = 800;
+            const height = 120;
+            const padding = {{ top: 10, bottom: 20, left: 0, right: 0 }};
+            const graphHeight = height - padding.top - padding.bottom;
+
+            // Update current stats
+            document.getElementById('timelineBrightness').textContent = data.current_brightness + '%';
+            const timeStr = String(data.current_hour).padStart(2, '0') + ':' + String(data.current_minute).padStart(2, '0');
+            document.getElementById('timelineTime').textContent = timeStr;
+
+            // Clear existing dynamic elements
+            svg.querySelectorAll('.timeline-curve, .timeline-fill, .timeline-marker, .timeline-marker-line, .timeline-sun-marker').forEach(el => el.remove());
+
+            // Generate path for brightness curve
+            let pathData = '';
+            let fillPathData = '';
+
+            data.brightness_curve.forEach((point, index) => {{
+                const [hour, brightness] = point;
+                const x = (hour / 24) * width;
+                const y = padding.top + graphHeight - (brightness / 100) * graphHeight;
+
+                if (index === 0) {{
+                    pathData = `M ${{x}} ${{y}}`;
+                    fillPathData = `M ${{x}} ${{height - padding.bottom}}`;
+                }} else {{
+                    pathData += ` L ${{x}} ${{y}}`;
+                }}
+                fillPathData += ` L ${{x}} ${{y}}`;
+            }});
+
+            // Close the fill path
+            fillPathData += ` L ${{width}} ${{height - padding.bottom}} Z`;
+
+            // Create fill area
+            const fill = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            fill.setAttribute('class', 'timeline-fill');
+            fill.setAttribute('d', fillPathData);
+            svg.appendChild(fill);
+
+            // Create curve line
+            const curve = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            curve.setAttribute('class', 'timeline-curve');
+            curve.setAttribute('d', pathData);
+            svg.appendChild(curve);
+
+            // Add sunrise marker
+            const sunriseX = ((data.sunrise_hour + data.sunrise_minute / 60) / 24) * width;
+            const sunriseMarker = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            sunriseMarker.setAttribute('class', 'timeline-sun-marker');
+            sunriseMarker.setAttribute('x', sunriseX);
+            sunriseMarker.setAttribute('y', '8');
+            sunriseMarker.setAttribute('text-anchor', 'middle');
+            sunriseMarker.setAttribute('font-size', '12');
+            sunriseMarker.setAttribute('fill', '#FFA726');
+            sunriseMarker.textContent = '☀️';
+            svg.appendChild(sunriseMarker);
+
+            // Add sunset marker
+            const sunsetX = ((data.sunset_hour + data.sunset_minute / 60) / 24) * width;
+            const sunsetMarker = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            sunsetMarker.setAttribute('class', 'timeline-sun-marker');
+            sunsetMarker.setAttribute('x', sunsetX);
+            sunsetMarker.setAttribute('y', '8');
+            sunsetMarker.setAttribute('text-anchor', 'middle');
+            sunsetMarker.setAttribute('font-size', '12');
+            sunsetMarker.setAttribute('fill', '#FF6F00');
+            sunsetMarker.textContent = '🌙';
+            svg.appendChild(sunsetMarker);
+
+            // Add current time marker
+            const currentX = ((data.current_hour + data.current_minute / 60) / 24) * width;
+            const currentY = padding.top + graphHeight - (data.current_brightness / 100) * graphHeight;
+
+            // Marker line
+            const markerLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+            markerLine.setAttribute('class', 'timeline-marker-line');
+            markerLine.setAttribute('x1', currentX);
+            markerLine.setAttribute('y1', padding.top);
+            markerLine.setAttribute('x2', currentX);
+            markerLine.setAttribute('y2', height - padding.bottom);
+            svg.appendChild(markerLine);
+
+            // Marker circle
+            const marker = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            marker.setAttribute('class', 'timeline-marker');
+            marker.setAttribute('cx', currentX);
+            marker.setAttribute('cy', currentY);
+            marker.setAttribute('r', '5');
+            svg.appendChild(marker);
         }}
 
         async function toggleSunset(enable) {{
@@ -1714,6 +1950,17 @@ async fn handle_request(
         (&Method::GET, "/sunset-status") => {
             let enabled = *config.sunset_enabled.lock().await;
             let json = format!(r#"{{"enabled":{}}}"#, enabled);
+
+            Ok(Response::builder()
+                .status(200)
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(json)))
+                .unwrap())
+        }
+
+        (&Method::GET, "/sunset-timeline") => {
+            let timeline_data = crate::auto::get_timeline_data();
+            let json = serde_json::to_string(&timeline_data).unwrap();
 
             Ok(Response::builder()
                 .status(200)

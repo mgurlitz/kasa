@@ -197,3 +197,36 @@ pub fn run() -> (f64, i32) {
     // println!("Color temp: {}K", color_temp);
     (brightness, color_temp)
 }
+
+pub fn get_timeline_data() -> serde_json::Value {
+    let controller = LightController::new();
+    let now = Local::now();
+    let date = now.date_naive();
+
+    let (sunrise, sunset) = controller.sunrise_sunset_times(date)
+        .unwrap_or((NaiveTime::from_hms_opt(6,0,0).unwrap(), NaiveTime::from_hms_opt(21,0,0).unwrap()));
+
+    // Generate brightness values for every hour
+    let mut brightness_points = Vec::new();
+    for hour in 0..24 {
+        let time = NaiveTime::from_hms_opt(hour, 0, 0).unwrap();
+        let dt = date.and_time(time).and_local_timezone(Local).unwrap();
+        let brightness = controller.brightness_pct_tanh(dt);
+        brightness_points.push((hour, (brightness * 100.0).round() as u32));
+    }
+
+    let current_brightness = controller.brightness_pct_tanh(now);
+    let current_hour = now.hour();
+    let current_minute = now.minute();
+
+    serde_json::json!({
+        "current_brightness": (current_brightness * 100.0).round() as u32,
+        "current_hour": current_hour,
+        "current_minute": current_minute,
+        "sunrise_hour": sunrise.hour(),
+        "sunrise_minute": sunrise.minute(),
+        "sunset_hour": sunset.hour(),
+        "sunset_minute": sunset.minute(),
+        "brightness_curve": brightness_points,
+    })
+}
