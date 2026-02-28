@@ -497,32 +497,6 @@ fn format_html(config: &DashboardConfig) -> String {
             color: #4CAF50;
             font-size: 1.1em;
         }
-        .preset-buttons {
-            display: flex;
-            gap: 8px;
-            justify-content: center;
-            flex-wrap: wrap;
-        }
-        .btn-preset {
-            background: #2a4a6e;
-            color: #aaccff;
-            padding: 8px 16px;
-            border: 1px solid #3a5a8e;
-            font-size: 0.9em;
-            min-width: 55px;
-        }
-        .btn-preset:hover {
-            background: #3a5a8e;
-            border-color: #4a6a9e;
-        }
-        .btn-preset:active {
-            background: #1a3a5e;
-        }
-        .btn-preset:disabled {
-            background: #1a2a4e;
-            color: #666;
-            border-color: #2a3a5e;
-        }
         .btn-sunset-on {
             background: #FF9800;
             color: white;
@@ -532,54 +506,61 @@ fn format_html(config: &DashboardConfig) -> String {
             color: white;
         }
         .color-presets {
+            overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+            scrollbar-width: none;
         }
-        .color-presets h3 {
-            font-size: 0.9em;
-            margin: 0 0 10px 0;
-            text-align: center;
-            color: #aaa;
+        .color-presets::-webkit-scrollbar {
+            display: none;
         }
         .color-preset-buttons {
             display: flex;
-            gap: 8px;
+            gap: 10px;
             justify-content: center;
-            flex-wrap: wrap;
         }
         .btn-color-preset {
-            padding: 8px 16px;
-            border: 2px solid rgba(255,255,255,0.3);
-            font-size: 0.9em;
-            min-width: 70px;
-            font-weight: 500;
+            width: 36px;
+            height: 36px;
+            min-width: 36px;
+            border-radius: 50%;
+            padding: 0;
+            border: 3px solid rgba(255,255,255,0.2);
+            font-size: 0;
+            color: transparent;
+            flex-shrink: 0;
+            transition: border-color 0.15s, transform 0.1s;
+        }
+        .btn-color-preset:hover {
+            border-color: rgba(255,255,255,0.6);
+        }
+        .btn-color-preset .btn-text {
+            display: none;
+        }
+        .btn-color-preset .spinner {
+            width: 14px;
+            height: 14px;
         }
         .btn-color-yellow {
             background: #F5C542;
-            color: #333;
         }
         .btn-color-red {
             background: #E63946;
-            color: white;
         }
         .btn-color-white {
             background: #FFFFFF;
-            color: #333;
-            border-color: #ccc;
+            border-color: #999;
         }
         .btn-color-blue {
             background: #1E88E5;
-            color: white;
         }
         .btn-color-green {
             background: #43A047;
-            color: white;
         }
         .btn-color-purple {
             background: #8E44AD;
-            color: white;
         }
         .btn-color-orange {
             background: #FF6F00;
-            color: white;
         }
         .sunset-timeline {
             display: none;
@@ -770,28 +751,6 @@ fn format_html(config: &DashboardConfig) -> String {
                             <!-- Brightness curve will be added by JavaScript -->
                         </svg>
                     </div>
-                </div>
-                <div class="preset-buttons">
-                    <button class="btn-preset" onclick="setBrightnessPreset(1)">
-                        <span class="spinner"></span>
-                        <span class="btn-text">1%</span>
-                    </button>
-                    <button class="btn-preset" onclick="setBrightnessPreset(25)">
-                        <span class="spinner"></span>
-                        <span class="btn-text">25%</span>
-                    </button>
-                    <button class="btn-preset" onclick="setBrightnessPreset(50)">
-                        <span class="spinner"></span>
-                        <span class="btn-text">50%</span>
-                    </button>
-                    <button class="btn-preset" onclick="setBrightnessPreset(75)">
-                        <span class="spinner"></span>
-                        <span class="btn-text">75%</span>
-                    </button>
-                    <button class="btn-preset" onclick="setBrightnessPreset(100)">
-                        <span class="spinner"></span>
-                        <span class="btn-text">100%</span>
-                    </button>
                 </div>
                 <div class="color-presets">
                     <div class="color-preset-buttons">
@@ -1177,16 +1136,6 @@ fn format_html(config: &DashboardConfig) -> String {
             }}
 
             setTimeout(() => {{ statusEl.style.display = 'none'; }}, 2000);
-        }}
-
-        function setBrightnessPreset(value) {{
-            // Update slider position
-            const slider = document.getElementById('brightnessSlider');
-            slider.value = value;
-            updateBrightnessDisplay(value);
-
-            // Trigger brightness change
-            setBrightnessAll(value);
         }}
 
         async function setColorPreset(colorTemp, hue, saturation, brightness) {{
