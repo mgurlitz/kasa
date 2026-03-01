@@ -1319,10 +1319,64 @@ fn format_html(config: &DashboardConfig) -> String {
             }};
         }}
 
+        const COLOR_NAMES = [
+            [0,   100, 50,  'Red'],
+            [15,  100, 50,  'Vermilion'],
+            [30,  100, 50,  'Orange'],
+            [45,  100, 50,  'Amber'],
+            [60,  100, 50,  'Yellow'],
+            [75,  80,  50,  'Lime'],
+            [120, 100, 35,  'Green'],
+            [150, 100, 40,  'Emerald'],
+            [170, 100, 40,  'Teal'],
+            [180, 100, 40,  'Cyan'],
+            [200, 100, 45,  'Sky Blue'],
+            [220, 100, 50,  'Blue'],
+            [240, 100, 50,  'Indigo'],
+            [270, 100, 50,  'Purple'],
+            [290, 100, 50,  'Violet'],
+            [310, 100, 50,  'Magenta'],
+            [330, 100, 50,  'Pink'],
+            [345, 100, 50,  'Rose'],
+        ];
+
+        function colorName(h, s, l) {{
+            if (l <= 10) return 'Black';
+            if (l >= 95) return 'White';
+            if (s <= 10) {{
+                if (l < 30) return 'Dark Gray';
+                if (l < 60) return 'Gray';
+                return 'Light Gray';
+            }}
+            if (s <= 25) {{
+                if (l < 40) return 'Dark Gray';
+                if (l < 70) return 'Silver';
+                return 'Off-White';
+            }}
+            // Find nearest named hue
+            let bestName = COLOR_NAMES[0][3];
+            let bestDist = 999;
+            for (const [ch, cs, cl, name] of COLOR_NAMES) {{
+                // Hue wraps around 360
+                let dh = Math.abs(h - ch);
+                if (dh > 180) dh = 360 - dh;
+                const dist = dh;
+                if (dist < bestDist) {{
+                    bestDist = dist;
+                    bestName = name;
+                }}
+            }}
+            if (l < 25) return 'Dark ' + bestName;
+            if (l > 75) return 'Light ' + bestName;
+            return bestName;
+        }}
+
         let customColorTimer = null;
         function debouncedApplyCustomColor(hex) {{
             const label = document.querySelector('.btn-color-custom');
             label.style.background = hex;
+            const hsl = hexToHsl(hex);
+            label.title = colorName(hsl.h, hsl.s, hsl.l);
             if (customColorTimer) clearTimeout(customColorTimer);
             customColorTimer = setTimeout(() => applyCustomColor(hex), 300);
         }}
