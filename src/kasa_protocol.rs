@@ -152,7 +152,7 @@ pub async fn set_outlet_state(
     let cmd = "set_relay_state";
     let js = json!({svc: {cmd: {"state": state}}}).to_string();
     send_kasa_cmd(stream, &js).await;
-    let resp = &decrypt(&read_kasa_resp(stream).await.unwrap());
+    let _resp = &decrypt(&read_kasa_resp(stream).await.unwrap());
     // let resp: Value = serde_json::from_str(&resp)?;
     // let state = serde_json::from_value(resp[svc][cmd].clone())?;
     return Ok(state)

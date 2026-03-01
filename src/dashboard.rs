@@ -11,7 +11,6 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use serde::{Serialize, Deserialize};
-use tokio::io::AsyncReadExt;
 
 use crate::kasa_protocol;
 
