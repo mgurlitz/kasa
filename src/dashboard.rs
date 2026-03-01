@@ -1519,7 +1519,7 @@ fn format_html(config: &DashboardConfig) -> String {
             const sunriseMarker = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             sunriseMarker.setAttribute('class', 'timeline-sun-marker');
             sunriseMarker.setAttribute('x', sunriseX);
-            sunriseMarker.setAttribute('y', '8');
+            sunriseMarker.setAttribute('y', '15');
             sunriseMarker.setAttribute('text-anchor', 'middle');
             sunriseMarker.setAttribute('font-size', '12');
             sunriseMarker.setAttribute('fill', '#FFA726');
@@ -1531,7 +1531,7 @@ fn format_html(config: &DashboardConfig) -> String {
             const sunsetMarker = document.createElementNS('http://www.w3.org/2000/svg', 'text');
             sunsetMarker.setAttribute('class', 'timeline-sun-marker');
             sunsetMarker.setAttribute('x', sunsetX);
-            sunsetMarker.setAttribute('y', '8');
+            sunsetMarker.setAttribute('y', '15');
             sunsetMarker.setAttribute('text-anchor', 'middle');
             sunsetMarker.setAttribute('font-size', '12');
             sunsetMarker.setAttribute('fill', '#FF6F00');
