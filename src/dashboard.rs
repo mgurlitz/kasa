@@ -538,6 +538,7 @@ fn format_html(config: &DashboardConfig) -> String {
             gap: 10px;
             justify-content: center;
             flex-wrap: wrap;
+            padding: 4px 0;
         }
         .btn-color-preset {
             width: 36px;
