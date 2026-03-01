@@ -584,6 +584,35 @@ fn format_html(config: &DashboardConfig) -> String {
         .btn-color-orange {
             background: #FF6F00;
         }
+        .btn-color-custom {
+            width: 36px;
+            height: 36px;
+            min-width: 36px;
+            border-radius: 50%;
+            border: 3px dashed rgba(255,255,255,0.4);
+            cursor: pointer;
+            position: relative;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: conic-gradient(red, yellow, lime, aqua, blue, magenta, red);
+            box-sizing: border-box;
+            transition: border-color 0.15s, transform 0.1s;
+        }
+        .btn-color-custom:hover {
+            border-color: rgba(255,255,255,0.8);
+            transform: scale(1.05);
+        }
+        .btn-color-custom input[type="color"] {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            opacity: 0;
+            cursor: pointer;
+            border: none;
+            padding: 0;
+        }
         .sunset-timeline {
             display: none;
             padding: 15px 20px;
@@ -831,6 +860,9 @@ fn format_html(config: &DashboardConfig) -> String {
                             <span class="spinner"></span>
                             <span class="btn-text">Orange</span>
                         </button>
+                        <label class="btn-color-custom" title="Custom color">
+                            <input type="color" id="customColorPicker" value="#ff00ff" onchange="applyCustomColor(this.value)" oninput="updateCustomSwatch(this.value)">
+                        </label>
                     </div>
                 </div>
             </div>
@@ -1262,6 +1294,42 @@ fn format_html(config: &DashboardConfig) -> String {
             }}
 
             setTimeout(() => {{ statusEl.style.display = 'none'; }}, 2000);
+        }}
+
+        function hexToHsl(hex) {{
+            let r = parseInt(hex.slice(1, 3), 16) / 255;
+            let g = parseInt(hex.slice(3, 5), 16) / 255;
+            let b = parseInt(hex.slice(5, 7), 16) / 255;
+            const max = Math.max(r, g, b), min = Math.min(r, g, b);
+            let h, s, l = (max + min) / 2;
+            if (max === min) {{
+                h = s = 0;
+            }} else {{
+                const d = max - min;
+                s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+                switch (max) {{
+                    case r: h = ((g - b) / d + (g < b ? 6 : 0)) / 6; break;
+                    case g: h = ((b - r) / d + 2) / 6; break;
+                    case b: h = ((r - g) / d + 4) / 6; break;
+                }}
+            }}
+            return {{
+                h: Math.round(h * 360),
+                s: Math.round(s * 100),
+                l: Math.round(l * 100)
+            }};
+        }}
+
+        function updateCustomSwatch(hex) {{
+            const label = document.querySelector('.btn-color-custom');
+            label.style.background = hex;
+        }}
+
+        function applyCustomColor(hex) {{
+            const hsl = hexToHsl(hex);
+            const label = document.querySelector('.btn-color-custom');
+            label.style.background = hex;
+            setColorPreset(0, hsl.h, hsl.s, hsl.l);
         }}
 
         async function fetchSunsetStatus() {{
