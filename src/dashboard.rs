@@ -860,7 +860,7 @@ fn format_html(config: &DashboardConfig) -> String {
                             <span class="btn-text">Orange</span>
                         </button>
                         <label class="btn-color-custom" title="Custom color">
-                            <input type="color" id="customColorPicker" onchange="applyCustomColor(this.value)" oninput="updateCustomSwatch(this.value)">
+                            <input type="color" id="customColorPicker" oninput="debouncedApplyCustomColor(this.value)">
                         </label>
                     </div>
                 </div>
@@ -1319,9 +1319,12 @@ fn format_html(config: &DashboardConfig) -> String {
             }};
         }}
 
-        function updateCustomSwatch(hex) {{
+        let customColorTimer = null;
+        function debouncedApplyCustomColor(hex) {{
             const label = document.querySelector('.btn-color-custom');
             label.style.background = hex;
+            if (customColorTimer) clearTimeout(customColorTimer);
+            customColorTimer = setTimeout(() => applyCustomColor(hex), 300);
         }}
 
         function applyCustomColor(hex) {{
