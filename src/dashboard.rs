@@ -860,7 +860,7 @@ fn format_html(config: &DashboardConfig) -> String {
                             <span class="btn-text">Orange</span>
                         </button>
                         <label class="btn-color-custom" title="Custom color">
-                            <input type="color" id="customColorPicker" value="#ff00ff" onchange="applyCustomColor(this.value)" oninput="updateCustomSwatch(this.value)">
+                            <input type="color" id="customColorPicker" onchange="applyCustomColor(this.value)" oninput="updateCustomSwatch(this.value)">
                         </label>
                     </div>
                 </div>
@@ -1162,7 +1162,7 @@ fn format_html(config: &DashboardConfig) -> String {
             const slider = document.getElementById('brightnessSlider');
             const allControlButtons = document.querySelectorAll('.all-controls button');
 
-            // Disable all controls in the "All Devices" section
+            // Disable all controls in the All Devices section
             allControlButtons.forEach(btn => {{
                 btn.disabled = true;
                 btn.classList.add('loading');
@@ -1233,7 +1233,7 @@ fn format_html(config: &DashboardConfig) -> String {
             const allControlButtons = document.querySelectorAll('.all-controls button');
             const slider = document.getElementById('brightnessSlider');
 
-            // Disable all controls in the "All Devices" section
+            // Disable all controls in the All Devices section
             allControlButtons.forEach(btn => {{
                 btn.disabled = true;
                 btn.classList.add('loading');
