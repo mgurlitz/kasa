@@ -754,31 +754,31 @@ fn format_html(config: &DashboardConfig) -> String {
                 </div>
                 <div class="color-presets">
                     <div class="color-preset-buttons">
-                        <button class="btn-color-preset btn-color-yellow" onclick="setColorPreset(0, 348, 60, 50)">
+                        <button class="btn-color-preset btn-color-yellow" title="Yellow" onclick="setColorPreset(0, 348, 60, 50)">
                             <span class="spinner"></span>
                             <span class="btn-text">Yellow</span>
                         </button>
-                        <button class="btn-color-preset btn-color-red" onclick="setColorPreset(0, 354, 96, 52)">
+                        <button class="btn-color-preset btn-color-red" title="Red" onclick="setColorPreset(0, 354, 96, 52)">
                             <span class="spinner"></span>
                             <span class="btn-text">Red</span>
                         </button>
-                        <button class="btn-color-preset btn-color-white" onclick="setColorPreset(0, 0, 0, 100)">
+                        <button class="btn-color-preset btn-color-white" title="White" onclick="setColorPreset(0, 0, 0, 100)">
                             <span class="spinner"></span>
                             <span class="btn-text">White</span>
                         </button>
-                        <button class="btn-color-preset btn-color-blue" onclick="setColorPreset(0, 240, 100, 50)">
+                        <button class="btn-color-preset btn-color-blue" title="Blue" onclick="setColorPreset(0, 240, 100, 50)">
                             <span class="spinner"></span>
                             <span class="btn-text">Blue</span>
                         </button>
-                        <button class="btn-color-preset btn-color-green" onclick="setColorPreset(0, 120, 100, 50)">
+                        <button class="btn-color-preset btn-color-green" title="Green" onclick="setColorPreset(0, 120, 100, 50)">
                             <span class="spinner"></span>
                             <span class="btn-text">Green</span>
                         </button>
-                        <button class="btn-color-preset btn-color-purple" onclick="setColorPreset(0, 270, 100, 50)">
+                        <button class="btn-color-preset btn-color-purple" title="Purple" onclick="setColorPreset(0, 270, 100, 50)">
                             <span class="spinner"></span>
                             <span class="btn-text">Purple</span>
                         </button>
-                        <button class="btn-color-preset btn-color-orange" onclick="setColorPreset(0, 30, 100, 50)">
+                        <button class="btn-color-preset btn-color-orange" title="Orange" onclick="setColorPreset(0, 30, 100, 50)">
                             <span class="spinner"></span>
                             <span class="btn-text">Orange</span>
                         </button>
