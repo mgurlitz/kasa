@@ -57,7 +57,17 @@ async fn run_sunset_update(config: &DashboardConfig) -> bool {
     eprintln!("[sunset-auto] Running auto update");
 
     // Get brightness and color_temp from auto module
-    let (brightness, color_temp) = crate::auto::run();
+    let (auto_brightness, color_temp) = crate::auto::run();
+
+    // Check for manual override
+    let override_val = *config.sunset_brightness_override.lock().await;
+    let (brightness, use_override) = if let Some(ov) = override_val {
+        eprintln!("[sunset-auto] Using manual override brightness: {}%", ov);
+        (ov as f64 / 100.0, true)
+    } else {
+        (auto_brightness, false)
+    };
+
     eprintln!("[sunset-auto] Brightness: {:.2}, Color temp: {}K", brightness, color_temp);
 
     let locked = config.locked_devices.lock().await;
@@ -79,14 +89,27 @@ async fn run_sunset_update(config: &DashboardConfig) -> bool {
             DeviceType::Bulb => {
                 match tokio::net::TcpStream::connect(&device.host).await {
                     Ok(mut stream) => {
-                        let target = crate::kasa_protocol::LightState {
-                            brightness: Some((brightness * 100.0) as u32),
-                            color_temp: Some(color_temp as u32),
-                            err_code: Some(0),
-                            hue: Some(0),
-                            mode: Some("normal".to_string()),
-                            on_off: Some(1),
-                            saturation: Some(0),
+                        let target = if use_override {
+                            // Override: only set brightness, keep other params neutral
+                            crate::kasa_protocol::LightState {
+                                brightness: Some((brightness * 100.0) as u32),
+                                color_temp: None,
+                                err_code: None,
+                                hue: None,
+                                mode: None,
+                                on_off: None,
+                                saturation: None,
+                            }
+                        } else {
+                            crate::kasa_protocol::LightState {
+                                brightness: Some((brightness * 100.0) as u32),
+                                color_temp: Some(color_temp as u32),
+                                err_code: Some(0),
+                                hue: Some(0),
+                                mode: Some("normal".to_string()),
+                                on_off: Some(1),
+                                saturation: Some(0),
+                            }
                         };
 
                         // Try up to 3 times to set the state
@@ -173,6 +196,7 @@ pub struct DashboardConfig {
     pub sunset_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     pub locked_devices: Arc<Mutex<HashSet<String>>>,
     pub selected_devices: Arc<Mutex<HashSet<String>>>,
+    pub sunset_brightness_override: Arc<Mutex<Option<u32>>>,
 }
 
 impl DashboardConfig {
@@ -225,6 +249,7 @@ impl DashboardConfig {
             sunset_task: Arc::new(Mutex::new(None)),
             locked_devices: Arc::new(Mutex::new(HashSet::new())),
             selected_devices: Arc::new(Mutex::new(HashSet::new())),
+            sunset_brightness_override: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -694,6 +719,44 @@ fn format_html(config: &DashboardConfig) -> String {
         .timeline-sun-marker {
             filter: drop-shadow(0 0 2px rgba(255, 152, 0, 0.5));
         }
+        .btn-edit-override {
+            background: none;
+            border: 2px solid #666;
+            color: #888;
+            padding: 4px 8px;
+            font-size: 0.75em;
+            border-radius: 6px;
+            margin-left: 8px;
+            cursor: pointer;
+            transition: all 0.15s;
+        }
+        .btn-edit-override:hover {
+            border-color: #FF9800;
+            color: #FF9800;
+            transform: none;
+        }
+        .btn-edit-override.active {
+            border-color: #FF9800;
+            background: #FF9800;
+            color: #fff;
+        }
+        .timeline-graph.override-mode {
+            cursor: crosshair;
+        }
+        .timeline-marker.override {
+            fill: #FF9800;
+            stroke: #fff;
+            stroke-width: 2;
+        }
+        .timeline-marker-line.override {
+            stroke: #FF9800;
+        }
+        .override-label {
+            fill: #FF9800;
+            font-size: 11px;
+            font-family: system-ui, sans-serif;
+            font-weight: bold;
+        }
         @media (max-width: 600px) {
             .preset-buttons {
                 display: none !important;
@@ -783,7 +846,7 @@ fn format_html(config: &DashboardConfig) -> String {
                 </div>
                 <div class="sunset-timeline" id="sunsetTimeline">
                     <div class="timeline-header">
-                        <div class="timeline-title">🌅 SUNSET MODE ACTIVE</div>
+                        <div class="timeline-title">🌅 SUNSET MODE ACTIVE<button class="btn-edit-override" id="overrideBtn" onclick="toggleOverrideMode()" title="Manual override">✏️</button></div>
                         <div class="timeline-current">
                             <div class="timeline-stats">
                                 <div class="timeline-brightness" id="timelineBrightness">---%</div>
@@ -879,6 +942,11 @@ fn format_html(config: &DashboardConfig) -> String {
         let selectedHosts = new Set();
         let timelineUpdateInterval = null;
         let sunsetEnabled = false;
+        let overrideMode = false;
+        let overrideValue = null;
+        let isDragging = false;
+        let lastTimelineData = null;
+        let overrideDebounceTimer = null;
 
         function updateDeviceState(host, state) {{
             const deviceCard = document.querySelector(`[data-host="${{host}}"]`);
@@ -1388,12 +1456,127 @@ fn format_html(config: &DashboardConfig) -> String {
             setColorPreset(0, hsl.h, hsl.s, hsl.l);
         }}
 
+        function toggleOverrideMode() {{
+            overrideMode = !overrideMode;
+            const btn = document.getElementById('overrideBtn');
+            const graph = document.querySelector('.timeline-graph');
+
+            if (overrideMode) {{
+                btn.classList.add('active');
+                graph.classList.add('override-mode');
+                setupTimelineDrag();
+            }} else {{
+                btn.classList.remove('active');
+                graph.classList.remove('override-mode');
+                teardownTimelineDrag();
+                // Clear override on backend
+                fetch('/sunset-override', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body: 'clear=true'
+                }});
+                overrideValue = null;
+                // Redraw timeline without override marker
+                if (lastTimelineData) drawTimeline(lastTimelineData);
+            }}
+        }}
+
+        function getTimelineXFromEvent(e, svg) {{
+            const rect = svg.getBoundingClientRect();
+            const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+            const relX = (clientX - rect.left) / rect.width;
+            return Math.max(0, Math.min(1, relX));
+        }}
+
+        function interpolateBrightness(fraction) {{
+            if (!lastTimelineData || !lastTimelineData.brightness_curve) return 50;
+            const curve = lastTimelineData.brightness_curve;
+            const hour = fraction * 24;
+            // Find surrounding points
+            for (let i = 0; i < curve.length - 1; i++) {{
+                const [h0, b0] = curve[i];
+                const [h1, b1] = curve[i + 1];
+                if (hour >= h0 && hour <= h1) {{
+                    const t = (hour - h0) / (h1 - h0);
+                    return Math.round(b0 + t * (b1 - b0));
+                }}
+            }}
+            return curve[curve.length - 1][1];
+        }}
+
+        function handleTimelineDrag(e) {{
+            if (!overrideMode) return;
+            e.preventDefault();
+            const svg = document.getElementById('timelineSvg');
+            const fraction = getTimelineXFromEvent(e, svg);
+            const brightness = interpolateBrightness(fraction);
+            overrideValue = brightness;
+            // Update display immediately
+            document.getElementById('timelineBrightness').textContent = brightness + '%';
+            // Redraw with override marker
+            if (lastTimelineData) drawTimeline(lastTimelineData);
+            // Debounce the API call
+            if (overrideDebounceTimer) clearTimeout(overrideDebounceTimer);
+            overrideDebounceTimer = setTimeout(() => {{
+                fetch('/sunset-override', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body: `brightness=${{brightness}}`
+                }});
+            }}, 200);
+        }}
+
+        function onDragStart(e) {{
+            if (!overrideMode) return;
+            isDragging = true;
+            handleTimelineDrag(e);
+        }}
+
+        function onDragMove(e) {{
+            if (!isDragging) return;
+            handleTimelineDrag(e);
+        }}
+
+        function onDragEnd(e) {{
+            isDragging = false;
+        }}
+
+        function setupTimelineDrag() {{
+            const graph = document.querySelector('.timeline-graph');
+            graph.addEventListener('mousedown', onDragStart);
+            graph.addEventListener('touchstart', onDragStart, {{ passive: false }});
+            window.addEventListener('mousemove', onDragMove);
+            window.addEventListener('touchmove', onDragMove, {{ passive: false }});
+            window.addEventListener('mouseup', onDragEnd);
+            window.addEventListener('touchend', onDragEnd);
+        }}
+
+        function teardownTimelineDrag() {{
+            const graph = document.querySelector('.timeline-graph');
+            graph.removeEventListener('mousedown', onDragStart);
+            graph.removeEventListener('touchstart', onDragStart);
+            window.removeEventListener('mousemove', onDragMove);
+            window.removeEventListener('touchmove', onDragMove);
+            window.removeEventListener('mouseup', onDragEnd);
+            window.removeEventListener('touchend', onDragEnd);
+            isDragging = false;
+        }}
+
         async function fetchSunsetStatus() {{
             try {{
                 const resp = await fetch('/sunset-status');
                 if (resp.ok) {{
                     const data = await resp.json();
                     sunsetEnabled = data.enabled;
+                    if (data.override !== undefined && data.override !== null) {{
+                        overrideValue = data.override;
+                        overrideMode = true;
+                        const btn = document.getElementById('overrideBtn');
+                        const graph = document.querySelector('.timeline-graph');
+                        if (btn) btn.classList.add('active');
+                        if (graph) graph.classList.add('override-mode');
+                        setupTimelineDrag();
+                    }}
                     updateSunsetDisplay(data.enabled);
                 }} else {{
                     console.error('Failed to fetch sunset status:', resp.statusText);
@@ -1467,19 +1650,24 @@ fn format_html(config: &DashboardConfig) -> String {
         }}
 
         function drawTimeline(data) {{
+            lastTimelineData = data;
             const svg = document.getElementById('timelineSvg');
             const width = 800;
             const height = 120;
             const padding = {{ top: 10, bottom: 20, left: 0, right: 0 }};
             const graphHeight = height - padding.top - padding.bottom;
 
-            // Update current stats
-            document.getElementById('timelineBrightness').textContent = data.current_brightness + '%';
+            // Update current stats (show override value if active)
+            if (overrideMode && overrideValue !== null) {{
+                document.getElementById('timelineBrightness').textContent = overrideValue + '%';
+            }} else {{
+                document.getElementById('timelineBrightness').textContent = data.current_brightness + '%';
+            }}
             const timeStr = String(data.current_hour).padStart(2, '0') + ':' + String(data.current_minute).padStart(2, '0');
             document.getElementById('timelineTime').textContent = timeStr;
 
             // Clear existing dynamic elements
-            svg.querySelectorAll('.timeline-curve, .timeline-fill, .timeline-marker, .timeline-marker-line, .timeline-sun-marker').forEach(el => el.remove());
+            svg.querySelectorAll('.timeline-curve, .timeline-fill, .timeline-marker, .timeline-marker-line, .timeline-sun-marker, .override-label').forEach(el => el.remove());
 
             // Generate path for brightness curve
             let pathData = '';
@@ -1553,11 +1741,35 @@ fn format_html(config: &DashboardConfig) -> String {
 
             // Marker circle
             const marker = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-            marker.setAttribute('class', 'timeline-marker');
+            marker.setAttribute('class', 'timeline-marker' + (overrideMode && overrideValue !== null ? ' override' : ''));
             marker.setAttribute('cx', currentX);
             marker.setAttribute('cy', currentY);
             marker.setAttribute('r', '5');
             svg.appendChild(marker);
+
+            // Draw override marker if active
+            if (overrideMode && overrideValue !== null) {{
+                const overrideY = padding.top + graphHeight - (overrideValue / 100) * graphHeight;
+
+                // Horizontal dashed line at override brightness
+                const overrideLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+                overrideLine.setAttribute('class', 'timeline-marker-line override');
+                overrideLine.setAttribute('x1', 0);
+                overrideLine.setAttribute('y1', overrideY);
+                overrideLine.setAttribute('x2', width);
+                overrideLine.setAttribute('y2', overrideY);
+                overrideLine.setAttribute('stroke-dasharray', '6 3');
+                svg.appendChild(overrideLine);
+
+                // Override label
+                const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+                label.setAttribute('class', 'override-label');
+                label.setAttribute('x', width - 5);
+                label.setAttribute('y', overrideY - 4);
+                label.setAttribute('text-anchor', 'end');
+                label.textContent = overrideValue + '%';
+                svg.appendChild(label);
+            }}
         }}
 
         async function toggleSunset(enable) {{
@@ -2109,7 +2321,12 @@ async fn handle_request(
 
         (&Method::GET, "/sunset-status") => {
             let enabled = *config.sunset_enabled.lock().await;
-            let json = format!(r#"{{"enabled":{}}}"#, enabled);
+            let override_val = *config.sunset_brightness_override.lock().await;
+            let override_json = match override_val {
+                Some(v) => v.to_string(),
+                None => "null".to_string(),
+            };
+            let json = format!(r#"{{"enabled":{},"override":{}}}"#, enabled, override_json);
 
             Ok(Response::builder()
                 .status(200)
@@ -2223,6 +2440,45 @@ async fn handle_request(
             }
         }
 
+        (&Method::POST, "/sunset-override") => {
+            let body = req.collect().await?.to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            let params = parse_form_data(&body_str);
+
+            if params.get("clear").map(|s| s == "true").unwrap_or(false) {
+                *config.sunset_brightness_override.lock().await = None;
+                eprintln!("[/sunset-override] Cleared override");
+                let json = r#"{"override":null}"#;
+                Ok(Response::builder()
+                    .status(200)
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(Bytes::from(json)))
+                    .unwrap())
+            } else if let Some(brightness_str) = params.get("brightness") {
+                let brightness: u32 = brightness_str.parse().unwrap_or(50).clamp(1, 100);
+                *config.sunset_brightness_override.lock().await = Some(brightness);
+                eprintln!("[/sunset-override] Set override to {}%", brightness);
+
+                // Trigger an immediate update with the override
+                let config_clone = config.clone();
+                tokio::spawn(async move {
+                    run_sunset_update(&config_clone).await;
+                });
+
+                let json = format!(r#"{{"override":{}}}"#, brightness);
+                Ok(Response::builder()
+                    .status(200)
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(Bytes::from(json)))
+                    .unwrap())
+            } else {
+                Ok(Response::builder()
+                    .status(400)
+                    .body(Full::new(Bytes::from("Missing brightness or clear parameter")))
+                    .unwrap())
+            }
+        }
+
         (&Method::POST, "/sunset-toggle") => {
             let body = req.collect().await?.to_bytes();
             let body_str = String::from_utf8_lossy(&body);
@@ -2279,6 +2535,7 @@ async fn handle_request(
             } else {
                 // Disable sunset mode
                 *config.sunset_enabled.lock().await = false;
+                *config.sunset_brightness_override.lock().await = None;
 
                 // Abort the background task if it exists
                 if let Some(handle) = config.sunset_task.lock().await.take() {
