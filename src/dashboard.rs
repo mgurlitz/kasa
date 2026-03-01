@@ -505,18 +505,39 @@ fn format_html(config: &DashboardConfig) -> String {
             background: #607D8B;
             color: white;
         }
-        .color-presets {
-            overflow-x: auto;
-            -webkit-overflow-scrolling: touch;
-            scrollbar-width: none;
+        .preset-buttons {
+            display: flex;
+            gap: 8px;
+            justify-content: center;
+            flex-wrap: wrap;
         }
-        .color-presets::-webkit-scrollbar {
-            display: none;
+        .btn-preset {
+            background: #2a4a6e;
+            color: #aaccff;
+            padding: 8px 16px;
+            border: 1px solid #3a5a8e;
+            font-size: 0.9em;
+            min-width: 55px;
+        }
+        .btn-preset:hover {
+            background: #3a5a8e;
+            border-color: #4a6a9e;
+        }
+        .btn-preset:active {
+            background: #1a3a5e;
+        }
+        .btn-preset:disabled {
+            background: #1a2a4e;
+            color: #666;
+            border-color: #2a3a5e;
+        }
+        .color-presets {
         }
         .color-preset-buttons {
             display: flex;
             gap: 10px;
             justify-content: center;
+            flex-wrap: wrap;
         }
         .btn-color-preset {
             width: 36px;
@@ -527,8 +548,8 @@ fn format_html(config: &DashboardConfig) -> String {
             border: 3px solid rgba(255,255,255,0.2);
             font-size: 0;
             color: transparent;
-            flex-shrink: 0;
             transition: border-color 0.15s, transform 0.1s;
+            box-sizing: border-box;
         }
         .btn-color-preset:hover {
             border-color: rgba(255,255,255,0.6);
@@ -644,6 +665,11 @@ fn format_html(config: &DashboardConfig) -> String {
         .timeline-sun-marker {
             filter: drop-shadow(0 0 2px rgba(255, 152, 0, 0.5));
         }
+        @media (max-width: 600px) {
+            .preset-buttons {
+                display: none !important;
+            }
+        }
     "#;
 
     let mut device_cards = String::new();
@@ -751,6 +777,28 @@ fn format_html(config: &DashboardConfig) -> String {
                             <!-- Brightness curve will be added by JavaScript -->
                         </svg>
                     </div>
+                </div>
+                <div class="preset-buttons">
+                    <button class="btn-preset" onclick="setBrightnessPreset(1)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">1%</span>
+                    </button>
+                    <button class="btn-preset" onclick="setBrightnessPreset(25)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">25%</span>
+                    </button>
+                    <button class="btn-preset" onclick="setBrightnessPreset(50)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">50%</span>
+                    </button>
+                    <button class="btn-preset" onclick="setBrightnessPreset(75)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">75%</span>
+                    </button>
+                    <button class="btn-preset" onclick="setBrightnessPreset(100)">
+                        <span class="spinner"></span>
+                        <span class="btn-text">100%</span>
+                    </button>
                 </div>
                 <div class="color-presets">
                     <div class="color-preset-buttons">
@@ -1136,6 +1184,16 @@ fn format_html(config: &DashboardConfig) -> String {
             }}
 
             setTimeout(() => {{ statusEl.style.display = 'none'; }}, 2000);
+        }}
+
+        function setBrightnessPreset(value) {{
+            // Update slider position
+            const slider = document.getElementById('brightnessSlider');
+            slider.value = value;
+            updateBrightnessDisplay(value);
+
+            // Trigger brightness change
+            setBrightnessAll(value);
         }}
 
         async function setColorPreset(colorTemp, hue, saturation, brightness) {{
