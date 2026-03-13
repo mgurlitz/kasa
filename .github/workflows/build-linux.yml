@@ -1,0 +1,21 @@
+name: Build Linux Binary
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute version
+        run: |
+          VERSION="$(date +'%Y.%m.%d')-$(git rev-parse --short HEAD)"
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+
+      - name: Build release
+        run: cargo build --release
