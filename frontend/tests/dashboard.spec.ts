@@ -181,3 +181,26 @@ test('timeline renders current brightness from the timeline endpoint', async ({ 
   await expect(page.getByTestId('sunset-timeline')).toBeVisible();
   await expect(page.getByTestId('timeline-brightness')).toHaveText('80%');
 });
+
+test('device buttons disable and spin while a control request is in flight', async ({ page }) => {
+  await mockApi(page);
+  // Hold the control response open so we can observe the loading state.
+  let release: () => void = () => {};
+  await page.route('**/control', async (r) => {
+    await new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return r.fulfill({ body: 'OK' });
+  });
+
+  await page.goto('/');
+  const desk = page.getByTestId('device-card').filter({ hasText: 'Desk' });
+  const onBtn = desk.getByRole('button', { name: 'On', exact: true });
+  await onBtn.click();
+
+  await expect(onBtn).toBeDisabled();
+  await expect(onBtn).toHaveClass(/loading/);
+
+  release();
+  await expect(onBtn).toBeEnabled();
+});

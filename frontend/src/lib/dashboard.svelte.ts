@@ -26,6 +26,11 @@ class Dashboard {
   statusText = $state('');
   statusKind = $state<StatusKind>(null);
 
+  // In-flight tracking so controls can show spinners / disable themselves.
+  busyHosts = new SvelteSet<string>();
+  globalBusy = $state(false);
+  sunsetBusy = $state<'on' | 'off' | null>(null);
+
   #statusTimer: ReturnType<typeof setTimeout> | undefined;
 
   setStatus(text: string, kind: StatusKind, autoHide = false) {
@@ -100,6 +105,7 @@ class Dashboard {
   }
 
   async control(device: Device, action: 'on' | 'off') {
+    this.busyHosts.add(device.host);
     this.setStatus(`Sending ${action} command...`, 'loading');
     try {
       await api.control(device.host, device.device_type, action);
@@ -107,10 +113,13 @@ class Dashboard {
       this.setStatus(`${action.toUpperCase()} sent successfully`, 'success', true);
     } catch (err) {
       this.setStatus(errText(err), 'error', true);
+    } finally {
+      this.busyHosts.delete(device.host);
     }
   }
 
   async controlAll(action: 'on' | 'off') {
+    this.globalBusy = true;
     this.setStatus(`Sending ${action} to all devices...`, 'loading');
     try {
       await api.controlAll(action);
@@ -120,11 +129,14 @@ class Dashboard {
       this.setStatus(`All devices ${action.toUpperCase()} sent successfully`, 'success', true);
     } catch (err) {
       this.setStatus(errText(err), 'error', true);
+    } finally {
+      this.globalBusy = false;
     }
   }
 
   async setBrightnessAll(brightness: number) {
     this.brightness = brightness;
+    this.globalBusy = true;
     this.setStatus(`Setting brightness to ${brightness}% for all bulbs/dimmers...`, 'loading');
     try {
       await api.setBrightnessAll(brightness);
@@ -134,10 +146,13 @@ class Dashboard {
       this.setStatus(`Brightness set to ${brightness}%`, 'success', true);
     } catch (err) {
       this.setStatus(errText(err), 'error', true);
+    } finally {
+      this.globalBusy = false;
     }
   }
 
   async setColorPreset(colorTemp: number, hue: number, saturation: number, brightness: number) {
+    this.globalBusy = true;
     this.setStatus('Setting color preset for all bulbs...', 'loading');
     try {
       await api.setColorAll(colorTemp, hue, saturation, brightness);
@@ -149,6 +164,8 @@ class Dashboard {
       this.setStatus('Color preset applied to all bulbs', 'success', true);
     } catch (err) {
       this.setStatus(errText(err), 'error', true);
+    } finally {
+      this.globalBusy = false;
     }
   }
 
@@ -173,6 +190,7 @@ class Dashboard {
   }
 
   async toggleSunset(enable: boolean) {
+    this.sunsetBusy = enable ? 'on' : 'off';
     this.setStatus(`Turning Sunset ${enable ? 'ON' : 'OFF'}...`, 'loading');
     try {
       await api.toggleSunset(enable);
@@ -184,6 +202,8 @@ class Dashboard {
       this.setStatus(`Sunset turned ${enable ? 'ON' : 'OFF'}`, 'success', true);
     } catch (err) {
       this.setStatus(errText(err), 'error', true);
+    } finally {
+      this.sunsetBusy = null;
     }
   }
 

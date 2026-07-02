@@ -38,12 +38,20 @@
 <div class="all-controls">
   <div class="controls-layout">
     <div class="vertical-buttons">
-      <button class="btn-on" onclick={() => dashboard.controlAll('on')}>All On</button>
-      <button class="btn-off" onclick={() => dashboard.controlAll('off')}>All Off</button>
+      <button class="btn-on" class:loading={dashboard.globalBusy} disabled={dashboard.globalBusy} onclick={() => dashboard.controlAll('on')}>
+        <span class="spinner"></span><span class="btn-text">All On</span>
+      </button>
+      <button class="btn-off" class:loading={dashboard.globalBusy} disabled={dashboard.globalBusy} onclick={() => dashboard.controlAll('off')}>
+        <span class="spinner"></span><span class="btn-text">All Off</span>
+      </button>
       {#if !dashboard.sunsetEnabled}
-        <button class="btn-sunset-on" onclick={() => dashboard.toggleSunset(true)}>Sunset On</button>
+        <button class="btn-sunset-on" class:loading={dashboard.sunsetBusy === 'on'} disabled={dashboard.sunsetBusy === 'on'} onclick={() => dashboard.toggleSunset(true)}>
+          <span class="spinner"></span><span class="btn-text">Sunset On</span>
+        </button>
       {:else}
-        <button class="btn-sunset-off" onclick={() => dashboard.toggleSunset(false)}>Sunset Off</button>
+        <button class="btn-sunset-off" class:loading={dashboard.sunsetBusy === 'off'} disabled={dashboard.sunsetBusy === 'off'} onclick={() => dashboard.toggleSunset(false)}>
+          <span class="spinner"></span><span class="btn-text">Sunset Off</span>
+        </button>
       {/if}
     </div>
 
@@ -60,6 +68,7 @@
                 class="brightness-slider"
                 min="1"
                 max="100"
+                disabled={dashboard.globalBusy}
                 bind:value={sliderValue}
                 oninput={(e) => (sliderValue = Number(e.currentTarget.value))}
                 onchange={(e) => dashboard.setBrightnessAll(Number(e.currentTarget.value))}
@@ -72,7 +81,7 @@
 
         <div class="preset-buttons">
           {#each brightnessPresets as p (p)}
-            <button class="btn-preset" onclick={() => dashboard.setBrightnessAll(p)}>{p}%</button>
+            <button class="btn-preset" disabled={dashboard.globalBusy} onclick={() => dashboard.setBrightnessAll(p)}>{p}%</button>
           {/each}
         </div>
 
@@ -81,10 +90,12 @@
             {#each colorPresets as preset (preset.label)}
               <button
                 class="btn-color-preset {preset.cls}"
+                class:loading={dashboard.globalBusy}
+                disabled={dashboard.globalBusy}
                 title={preset.label}
                 onclick={() => dashboard.setColorPreset(...preset.args)}
               >
-                <span class="btn-text">{preset.label}</span>
+                <span class="spinner"></span><span class="btn-text">{preset.label}</span>
               </button>
             {/each}
             <label class="btn-color-custom" title={customTitle} style="background: {customHex}">

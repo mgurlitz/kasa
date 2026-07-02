@@ -8,6 +8,7 @@
   const state = $derived(dashboard.states[device.host]);
   const isLocked = $derived(dashboard.locked.has(device.host));
   const isSelected = $derived(dashboard.selected.has(device.host));
+  const busy = $derived(dashboard.busyHosts.has(device.host));
   const stateClass = $derived(state ? (state.isOn ? 'on' : 'off') : 'unknown');
 </script>
 
@@ -42,7 +43,21 @@
     {stateLabel(state)}
   </div>
   <div class="btn-group">
-    <button class="btn-on" onclick={() => dashboard.control(device, 'on')}>On</button>
-    <button class="btn-off" onclick={() => dashboard.control(device, 'off')}>Off</button>
+    <button
+      class="btn-on"
+      class:loading={busy}
+      disabled={busy}
+      onclick={() => dashboard.control(device, 'on')}
+    >
+      <span class="spinner"></span><span class="btn-text">On</span>
+    </button>
+    <button
+      class="btn-off"
+      class:loading={busy}
+      disabled={busy}
+      onclick={() => dashboard.control(device, 'off')}
+    >
+      <span class="spinner"></span><span class="btn-text">Off</span>
+    </button>
   </div>
 </div>
