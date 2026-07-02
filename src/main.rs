@@ -14,7 +14,7 @@ struct Args {
     #[arg(short, long)]
     verbose: bool,
 
-    #[arg(short, long)]
+    #[arg(long)]
     plug: bool,
 
     #[clap(subcommand)]

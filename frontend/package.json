@@ -1,0 +1,31 @@
+{
+  "name": "kasa-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node ./node_modules/vite/bin/vite.js --host 127.0.0.1",
+    "build": "node ./node_modules/vite/bin/vite.js build",
+    "preview": "node ./node_modules/vite/bin/vite.js preview --host 127.0.0.1",
+    "check": "node ./node_modules/svelte-check/bin/svelte-check --tsconfig ./tsconfig.json",
+    "test": "node ./node_modules/vitest/vitest.mjs run && node ./node_modules/@playwright/test/cli.js test",
+    "test:unit": "node ./node_modules/vitest/vitest.mjs run",
+    "test:unit:watch": "node ./node_modules/vitest/vitest.mjs",
+    "test:e2e": "node ./node_modules/@playwright/test/cli.js test",
+    "test:e2e:install": "node ./node_modules/@playwright/test/cli.js install chromium",
+    "test:e2e:ui": "node ./node_modules/@playwright/test/cli.js test --ui"
+  },
+  "dependencies": {
+    "svelte": "^5.38.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.54.2",
+    "@sveltejs/vite-plugin-svelte": "^7.1.2",
+    "@tsconfig/svelte": "^5.0.4",
+    "@types/node": "^24.10.1",
+    "svelte-check": "^4.3.1",
+    "typescript": "^5.9.2",
+    "vite": "^8.0.16",
+    "vitest": "^4.1.8"
+  }
+}

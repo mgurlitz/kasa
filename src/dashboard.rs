@@ -2087,6 +2087,78 @@ fn urlencoding_decode(s: &str) -> String {
     result
 }
 
+/// Serves the SPA shell for `/`. Prefers a runtime `frontend/dist/index.html`
+/// (handy for `cargo run` after a local `npm run build`), then the assets
+/// embedded at compile time, and finally falls back to the legacy inline
+/// dashboard so `cargo run` works with no frontend build at all.
+async fn serve_index(config: &DashboardConfig) -> Response<Full<Bytes>> {
+    if let Ok(bytes) = tokio::fs::read("frontend/dist/index.html").await {
+        return Response::builder()
+            .status(200)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .body(Full::new(Bytes::from(bytes)))
+            .unwrap();
+    }
+    if let Some(asset) = crate::frontend::asset("index.html") {
+        return Response::builder()
+            .status(200)
+            .header("Content-Type", asset.content_type)
+            .header("Cache-Control", "no-store")
+            .body(Full::new(Bytes::from(asset.bytes)))
+            .unwrap();
+    }
+    let html = format_html(config);
+    Response::builder()
+        .status(200)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .body(Full::new(Bytes::from(html)))
+        .unwrap()
+}
+
+/// Serves `/assets/*` from a runtime dist dir if present, otherwise from the
+/// compile-time embedded assets. Rejects path traversal.
+async fn serve_frontend_asset(request_path: &str) -> Response<Full<Bytes>> {
+    // request_path looks like "/assets/index-abc123.js"; the embedded/dist key
+    // is the same string without the leading slash.
+    let rel = request_path.trim_start_matches('/');
+    let is_safe = !rel.is_empty()
+        && std::path::Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !is_safe {
+        return not_found();
+    }
+
+    let runtime_path = std::path::PathBuf::from("frontend/dist").join(rel);
+    if let Ok(bytes) = tokio::fs::read(&runtime_path).await {
+        return Response::builder()
+            .status(200)
+            .header("Content-Type", crate::frontend::content_type_for_path(rel))
+            .header("Cache-Control", "public, max-age=31536000, immutable")
+            .body(Full::new(Bytes::from(bytes)))
+            .unwrap();
+    }
+
+    if let Some(asset) = crate::frontend::asset(rel) {
+        return Response::builder()
+            .status(200)
+            .header("Content-Type", asset.content_type)
+            .header("Cache-Control", "public, max-age=31536000, immutable")
+            .body(Full::new(Bytes::from(asset.bytes)))
+            .unwrap();
+    }
+
+    not_found()
+}
+
+fn not_found() -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(404)
+        .body(Full::new(Bytes::from("Not found")))
+        .unwrap()
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     config: Arc<DashboardConfig>,
@@ -2098,11 +2170,30 @@ async fn handle_request(
 
     match (method, path) {
         (&Method::GET, "/" | "/dashboard") => {
-            let html = format_html(&config);
+            Ok(serve_index(&config).await)
+        }
+
+        (&Method::GET, p) if p.starts_with("/assets/") => {
+            Ok(serve_frontend_asset(p).await)
+        }
+
+        (&Method::GET, "/get-devices") => {
+            let devices: Vec<_> = config
+                .devices
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "name": d.name,
+                        "host": d.host,
+                        "device_type": d.device_type.as_str(),
+                    })
+                })
+                .collect();
+            let json = serde_json::to_string(&devices).unwrap_or_else(|_| "[]".to_string());
             Ok(Response::builder()
                 .status(200)
-                .header("Content-Type", "text/html; charset=utf-8")
-                .body(Full::new(Bytes::from(html)))
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(json)))
                 .unwrap())
         }
 
