@@ -6,22 +6,27 @@ export interface Device {
   device_type: DeviceKind;
 }
 
-// The backend serializes DeviceState as an externally-tagged enum, e.g.
-//   { "Bulb": { "is_on": true, "brightness": 50 } }
-//   { "Plug": { "is_on": false } }
-//   { "Dimmer": { "is_on": true, "brightness": 30 } }
-export type RawDeviceState =
-  | { Bulb: { is_on: boolean; brightness: number } }
-  | { Plug: { is_on: boolean } }
-  | { Dimmer: { is_on: boolean; brightness: number } };
-
-export type StatesResponse = Record<string, RawDeviceState>;
-
-// Normalized, flat shape the UI actually renders.
+/** Normalized, flat device state the UI renders. */
 export interface DeviceState {
   kind: DeviceKind;
   isOn: boolean;
   brightness: number | null;
+}
+
+// ---- Wire types (JSON API under /api) ----
+
+export interface ApiStateView {
+  is_on: boolean;
+  brightness: number | null;
+}
+
+export interface ApiDevice {
+  name: string;
+  host: string;
+  device_type: DeviceKind;
+  state: ApiStateView | null;
+  locked: boolean;
+  selected: boolean;
 }
 
 export interface SunsetStatus {

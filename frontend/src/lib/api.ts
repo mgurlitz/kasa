@@ -1,102 +1,75 @@
-import type {
-  Device,
-  DeviceState,
-  RawDeviceState,
-  StatesResponse,
-  SunsetStatus,
-  TimelineData,
-} from './types';
-import { normalizeState } from './helpers';
+import type { ApiDevice, SunsetStatus, TimelineData } from './types';
 
-/** POST a form-encoded body, matching the current dashboard endpoints. */
-async function postForm(path: string, params: Record<string, string>): Promise<string> {
-  const body = new URLSearchParams(params).toString();
+/** JSON request helper for the /api surface. Throws Error(detail) on failure. */
+async function request<T>(method: string, path: string, body?: unknown): Promise<T | undefined> {
+  const hasBody = body !== undefined;
   const response = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body,
+    method,
+    headers: hasBody ? { 'Content-Type': 'application/json' } : undefined,
+    body: hasBody ? JSON.stringify(body) : undefined,
   });
+
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      const parsed = await response.json();
+      if (parsed && typeof parsed.error === 'string') detail = parsed.error;
+    } catch {
+      // non-JSON error body; keep status text
+    }
+    throw new Error(detail);
+  }
+
+  if (response.status === 204) return undefined;
   const text = await response.text();
-  if (!response.ok) {
-    throw new Error(text || `${response.status} ${response.statusText}`);
-  }
-  return text;
+  if (!text) return undefined;
+  return JSON.parse(text) as T;
 }
 
-async function getJson<T>(path: string): Promise<T> {
-  const response = await fetch(path);
-  if (!response.ok) {
-    throw new Error(`${response.status} ${response.statusText}`);
-  }
-  return (await response.json()) as T;
+const enc = encodeURIComponent;
+
+export function fetchDevices(): Promise<ApiDevice[] | undefined> {
+  return request<ApiDevice[]>('GET', '/api/devices');
 }
 
-export async function fetchDevices(): Promise<Device[]> {
-  return getJson<Device[]>('/get-devices');
+export function fetchSunsetStatus(): Promise<SunsetStatus | undefined> {
+  return request<SunsetStatus>('GET', '/api/sunset');
 }
 
-export async function fetchStates(): Promise<Record<string, DeviceState>> {
-  const raw = await getJson<StatesResponse>('/get-states');
-  const out: Record<string, DeviceState> = {};
-  for (const [host, state] of Object.entries(raw)) {
-    out[host] = normalizeState(state as RawDeviceState);
-  }
-  return out;
+export function fetchTimeline(): Promise<TimelineData | undefined> {
+  return request<TimelineData>('GET', '/api/sunset/timeline');
 }
 
-export async function fetchLocks(): Promise<string[]> {
-  return getJson<string[]>('/get-locks');
+export function control(host: string, on: boolean): Promise<unknown> {
+  return request('POST', `/api/devices/${enc(host)}/power`, { on });
 }
 
-export async function fetchSelections(): Promise<string[]> {
-  return getJson<string[]>('/get-selections');
+export function controlAll(on: boolean): Promise<unknown> {
+  return request('POST', '/api/power', { on });
 }
 
-export async function fetchSunsetStatus(): Promise<SunsetStatus> {
-  return getJson<SunsetStatus>('/sunset-status');
+export function setBrightnessAll(value: number): Promise<unknown> {
+  return request('POST', '/api/brightness', { value });
 }
 
-export async function fetchTimeline(): Promise<TimelineData> {
-  return getJson<TimelineData>('/sunset-timeline');
+export function setColorAll(hue: number, saturation: number, brightness: number, colorTemp = 0): Promise<unknown> {
+  return request('POST', '/api/color', { hue, saturation, brightness, color_temp: colorTemp });
 }
 
-export function control(host: string, deviceType: string, action: 'on' | 'off'): Promise<string> {
-  return postForm('/control', { host, device_type: deviceType, action });
+export async function setLock(host: string, value: boolean): Promise<boolean> {
+  const res = await request<{ locked: boolean }>('POST', `/api/devices/${enc(host)}/lock`, { value });
+  return res?.locked ?? value;
 }
 
-export function controlAll(action: 'on' | 'off'): Promise<string> {
-  return postForm('/control-all', { action });
+export async function setSelect(host: string, value: boolean): Promise<boolean> {
+  const res = await request<{ selected: boolean }>('POST', `/api/devices/${enc(host)}/select`, { value });
+  return res?.selected ?? value;
 }
 
-export function setBrightnessAll(brightness: number): Promise<string> {
-  return postForm('/set-brightness-all', { brightness: String(brightness) });
+export function setSunset(enabled: boolean): Promise<unknown> {
+  return request('POST', '/api/sunset', { enabled });
 }
 
-export function setColorAll(colorTemp: number, hue: number, saturation: number, brightness: number): Promise<string> {
-  return postForm('/set-color-all', {
-    color_temp: String(colorTemp),
-    hue: String(hue),
-    saturation: String(saturation),
-    brightness: String(brightness),
-  });
-}
-
-export async function toggleLock(host: string): Promise<boolean> {
-  const text = await postForm('/toggle-lock', { host });
-  return JSON.parse(text).locked as boolean;
-}
-
-export async function toggleSelect(host: string): Promise<boolean> {
-  const text = await postForm('/toggle-select', { host });
-  return JSON.parse(text).selected as boolean;
-}
-
-export async function setSunsetOverride(brightness: number | null): Promise<number | null> {
-  const params: Record<string, string> = brightness == null ? { clear: 'true' } : { brightness: String(brightness) };
-  const text = await postForm('/sunset-override', params);
-  return JSON.parse(text).override as number | null;
-}
-
-export function toggleSunset(enable: boolean): Promise<string> {
-  return postForm('/sunset-toggle', { enable: String(enable) });
+export function setOverride(brightness: number | null): Promise<unknown> {
+  return request('PUT', '/api/sunset/override', { brightness });
 }

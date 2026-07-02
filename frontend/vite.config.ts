@@ -9,20 +9,7 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      '/control': backend,
-      '/control-all': backend,
-      '/set-brightness-all': backend,
-      '/set-color-all': backend,
-      '/get-states': backend,
-      '/get-devices': backend,
-      '/get-locks': backend,
-      '/get-selections': backend,
-      '/toggle-lock': backend,
-      '/toggle-select': backend,
-      '/sunset-status': backend,
-      '/sunset-timeline': backend,
-      '/sunset-override': backend,
-      '/sunset-toggle': backend
+      '/api': backend
     }
   },
   preview: {

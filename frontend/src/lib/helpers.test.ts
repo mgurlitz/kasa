@@ -4,38 +4,11 @@ import {
   formatClock,
   hexToHsl,
   interpolateBrightness,
-  normalizeState,
   stateLabel,
   timelineCurvePath,
   timelineX,
   timelineY,
 } from './helpers';
-
-describe('normalizeState', () => {
-  it('flattens a bulb', () => {
-    expect(normalizeState({ Bulb: { is_on: true, brightness: 50 } })).toEqual({
-      kind: 'bulb',
-      isOn: true,
-      brightness: 50,
-    });
-  });
-
-  it('flattens a plug (no brightness)', () => {
-    expect(normalizeState({ Plug: { is_on: false } })).toEqual({
-      kind: 'plug',
-      isOn: false,
-      brightness: null,
-    });
-  });
-
-  it('flattens a dimmer', () => {
-    expect(normalizeState({ Dimmer: { is_on: true, brightness: 30 } })).toEqual({
-      kind: 'dimmer',
-      isOn: true,
-      brightness: 30,
-    });
-  });
-});
 
 describe('stateLabel', () => {
   it('shows loading when undefined', () => {

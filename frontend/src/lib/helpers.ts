@@ -1,15 +1,4 @@
-import type { DeviceState, RawDeviceState } from './types';
-
-/** Flatten the backend's externally-tagged DeviceState into a flat shape. */
-export function normalizeState(raw: RawDeviceState): DeviceState {
-  if ('Bulb' in raw) {
-    return { kind: 'bulb', isOn: raw.Bulb.is_on, brightness: raw.Bulb.brightness };
-  }
-  if ('Dimmer' in raw) {
-    return { kind: 'dimmer', isOn: raw.Dimmer.is_on, brightness: raw.Dimmer.brightness };
-  }
-  return { kind: 'plug', isOn: raw.Plug.is_on, brightness: null };
-}
+import type { DeviceState } from './types';
 
 /** Human label for a device state display, e.g. "On · 50%" or "Off". */
 export function stateLabel(state: DeviceState | undefined): string {

@@ -1,16 +1,10 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const devices = [
-  { name: 'Desk', host: '192.168.1.10:9999', device_type: 'bulb' },
-  { name: 'Ceiling', host: '192.168.1.11:9999', device_type: 'dimmer' },
-  { name: 'Fan', host: '192.168.1.12:9999', device_type: 'plug' },
+const apiDevices = [
+  { name: 'Desk', host: '192.168.1.10:9999', device_type: 'bulb', state: { is_on: true, brightness: 50 }, locked: false, selected: false },
+  { name: 'Ceiling', host: '192.168.1.11:5577', device_type: 'dimmer', state: { is_on: false, brightness: 30 }, locked: false, selected: false },
+  { name: 'Fan', host: '192.168.1.12:9999', device_type: 'plug', state: { is_on: false, brightness: null }, locked: false, selected: false },
 ];
-
-const states = {
-  '192.168.1.10:9999': { Bulb: { is_on: true, brightness: 50 } },
-  '192.168.1.11:9999': { Dimmer: { is_on: false, brightness: 30 } },
-  '192.168.1.12:9999': { Plug: { is_on: false } },
-};
 
 const timeline = {
   current_brightness: 80,
@@ -26,55 +20,65 @@ const timeline = {
 interface MockOptions {
   sunsetEnabled?: boolean;
   override?: number | null;
-  locks?: string[];
-  selections?: string[];
+  locked?: string[];
+  selected?: string[];
+}
+
+interface Captured {
+  power?: unknown;
+  brightness?: unknown;
+  color?: unknown;
+  sunset?: unknown;
+  devicePower?: { host: string; body: unknown };
+}
+
+async function json(route: import('@playwright/test').Route) {
+  return route.request().postDataJSON();
 }
 
 async function mockApi(page: Page, opts: MockOptions = {}) {
-  const captured: { control?: string; controlAll?: string; brightness?: string; color?: string; sunset?: string } = {};
-  await page.route('**/get-devices', (r) => r.fulfill({ json: devices }));
-  await page.route('**/get-states', (r) => r.fulfill({ json: states }));
-  await page.route('**/get-locks', (r) => r.fulfill({ json: opts.locks ?? [] }));
-  await page.route('**/get-selections', (r) => r.fulfill({ json: opts.selections ?? [] }));
-  await page.route('**/sunset-status', (r) =>
-    r.fulfill({ json: { enabled: opts.sunsetEnabled ?? false, override: opts.override ?? null } }),
+  const captured: Captured = {};
+  const devices = apiDevices.map((d) => ({
+    ...d,
+    locked: (opts.locked ?? []).includes(d.host),
+    selected: (opts.selected ?? []).includes(d.host),
+  }));
+
+  await page.route('**/api/devices', (r) => r.fulfill({ json: devices }));
+  await page.route('**/api/sunset', (r) => {
+    if (r.request().method() === 'GET') {
+      return r.fulfill({ json: { enabled: opts.sunsetEnabled ?? false, override: opts.override ?? null } });
+    }
+    captured.sunset = r.request().postDataJSON();
+    return r.fulfill({ status: 204, body: '' });
+  });
+  await page.route('**/api/sunset/timeline', (r) => r.fulfill({ json: timeline }));
+  await page.route('**/api/sunset/override', (r) =>
+    r.fulfill({ json: { enabled: opts.sunsetEnabled ?? false, override: r.request().postDataJSON()?.brightness ?? null } }),
   );
-  await page.route('**/sunset-timeline', (r) => r.fulfill({ json: timeline }));
-  await page.route('**/control', (r) => {
-    captured.control = r.request().postData() ?? '';
-    return r.fulfill({ body: 'OK' });
+  await page.route('**/api/power', async (r) => {
+    captured.power = await json(r);
+    return r.fulfill({ status: 204, body: '' });
   });
-  await page.route('**/control-all', (r) => {
-    captured.controlAll = r.request().postData() ?? '';
-    return r.fulfill({ body: 'OK' });
+  await page.route('**/api/brightness', async (r) => {
+    captured.brightness = await json(r);
+    return r.fulfill({ status: 204, body: '' });
   });
-  await page.route('**/set-brightness-all', (r) => {
-    captured.brightness = r.request().postData() ?? '';
-    return r.fulfill({ body: 'OK' });
+  await page.route('**/api/color', async (r) => {
+    captured.color = await json(r);
+    return r.fulfill({ status: 204, body: '' });
   });
-  await page.route('**/set-color-all', (r) => {
-    captured.color = r.request().postData() ?? '';
-    return r.fulfill({ body: 'OK' });
+  await page.route('**/api/devices/*/power', async (r) => {
+    const m = r.request().url().match(/devices\/([^/]+)\/power/);
+    captured.devicePower = { host: decodeURIComponent(m?.[1] ?? ''), body: await json(r) };
+    return r.fulfill({ status: 204, body: '' });
   });
-  await page.route('**/toggle-lock', (r) => {
-    const host = new URLSearchParams(r.request().postData() ?? '').get('host') ?? '';
-    const locked = !(opts.locks ?? []).includes(host);
-    return r.fulfill({ json: { locked } });
-  });
-  await page.route('**/toggle-select', (r) => {
-    const host = new URLSearchParams(r.request().postData() ?? '').get('host') ?? '';
-    const selected = !(opts.selections ?? []).includes(host);
-    return r.fulfill({ json: { selected } });
-  });
-  await page.route('**/sunset-toggle', (r) => {
-    captured.sunset = r.request().postData() ?? '';
-    return r.fulfill({ body: 'OK' });
-  });
-  await page.route('**/sunset-override', (r) => r.fulfill({ json: { override: null } }));
+  await page.route('**/api/devices/*/lock', async (r) => r.fulfill({ json: { locked: (await json(r)).value } }));
+  await page.route('**/api/devices/*/select', async (r) => r.fulfill({ json: { selected: (await json(r)).value } }));
   return captured;
 }
 
-test('renders devices and their normalized states', async ({ page }) => {
+test('renders devices and their states', async ({ page }) => {
   await mockApi(page);
   await page.goto('/');
 
@@ -85,24 +89,24 @@ test('renders devices and their normalized states', async ({ page }) => {
   await expect(cards.filter({ hasText: 'Fan' }).getByTestId('device-state')).toHaveText('Off');
 });
 
-test('per-device on/off posts and optimistically updates', async ({ page }) => {
+test('per-device on/off posts to /api/devices/{host}/power', async ({ page }) => {
   const captured = await mockApi(page);
   await page.goto('/');
 
   const fan = page.getByTestId('device-card').filter({ hasText: 'Fan' });
   await fan.getByRole('button', { name: 'On', exact: true }).click();
 
-  await expect.poll(() => captured.control).toContain('action=on');
-  expect(captured.control).toContain('device_type=plug');
+  await expect.poll(() => captured.devicePower?.host).toBe('192.168.1.12:9999');
+  expect(captured.devicePower?.body).toEqual({ on: true });
   await expect(fan.getByTestId('device-state')).toHaveText('On');
 });
 
-test('all on affects every device when none selected', async ({ page }) => {
+test('all on posts {on:true} to /api/power', async ({ page }) => {
   const captured = await mockApi(page);
   await page.goto('/');
 
   await page.getByRole('button', { name: 'All On' }).click();
-  await expect.poll(() => captured.controlAll).toContain('action=on');
+  await expect.poll(() => captured.power).toEqual({ on: true });
   for (const name of ['Desk', 'Ceiling', 'Fan']) {
     await expect(
       page.getByTestId('device-card').filter({ hasText: name }).getByTestId('device-state'),
@@ -118,7 +122,7 @@ test('brightness slider commits and updates the value label', async ({ page }) =
   await slider.fill('75');
   await slider.dispatchEvent('change');
 
-  await expect.poll(() => captured.brightness).toContain('brightness=75');
+  await expect.poll(() => captured.brightness).toEqual({ value: 75 });
   await expect(page.getByTestId('brightness-value')).toHaveText('75%');
 });
 
@@ -127,7 +131,7 @@ test('brightness preset sends the preset value', async ({ page }) => {
   await page.goto('/');
 
   await page.getByRole('button', { name: '25%' }).click();
-  await expect.poll(() => captured.brightness).toContain('brightness=25');
+  await expect.poll(() => captured.brightness).toEqual({ value: 25 });
 });
 
 test('color preset posts hue/saturation/brightness', async ({ page }) => {
@@ -135,9 +139,7 @@ test('color preset posts hue/saturation/brightness', async ({ page }) => {
   await page.goto('/');
 
   await page.getByRole('button', { name: 'Blue' }).click();
-  await expect.poll(() => captured.color).toContain('hue=240');
-  expect(captured.color).toContain('saturation=100');
-  expect(captured.color).toContain('brightness=50');
+  await expect.poll(() => captured.color).toEqual({ hue: 240, saturation: 100, brightness: 50, color_temp: 0 });
 });
 
 test('lock and select toggles reflect on the card', async ({ page }) => {
@@ -152,22 +154,21 @@ test('lock and select toggles reflect on the card', async ({ page }) => {
   await expect(desk).toHaveClass(/selected/);
 });
 
-test('sunset off shows the Sunset On button; enabling swaps controls', async ({ page }) => {
+test('sunset off shows Sunset On; enabling swaps to the timeline', async ({ page }) => {
   const captured = await mockApi(page);
   await page.goto('/');
 
   await expect(page.getByRole('button', { name: 'Sunset On' })).toBeVisible();
   await page.getByRole('button', { name: 'Sunset On' }).click();
 
-  await expect.poll(() => captured.sunset).toContain('enable=true');
-  // With no selection, enabling sunset shows the timeline and hides manual controls.
+  await expect.poll(() => captured.sunset).toEqual({ enabled: true });
   await expect(page.getByTestId('sunset-timeline')).toBeVisible();
   await expect(page.getByTestId('brightness-slider')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Sunset Off' })).toBeVisible();
 });
 
 test('sunset enabled with a selection keeps manual controls visible', async ({ page }) => {
-  await mockApi(page, { sunsetEnabled: true, selections: ['192.168.1.10:9999'] });
+  await mockApi(page, { sunsetEnabled: true, selected: ['192.168.1.10:9999'] });
   await page.goto('/');
 
   await expect(page.getByTestId('brightness-slider')).toBeVisible();
@@ -184,13 +185,12 @@ test('timeline renders current brightness from the timeline endpoint', async ({ 
 
 test('device buttons disable and spin while a control request is in flight', async ({ page }) => {
   await mockApi(page);
-  // Hold the control response open so we can observe the loading state.
   let release: () => void = () => {};
-  await page.route('**/control', async (r) => {
+  await page.route('**/api/devices/*/power', async (r) => {
     await new Promise<void>((resolve) => {
       release = resolve;
     });
-    return r.fulfill({ body: 'OK' });
+    return r.fulfill({ status: 204, body: '' });
   });
 
   await page.goto('/');

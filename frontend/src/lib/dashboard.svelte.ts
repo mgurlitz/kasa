@@ -1,6 +1,6 @@
 import { SvelteSet } from 'svelte/reactivity';
 import * as api from './api';
-import type { Device, DeviceKind, DeviceState, SunsetStatus, TimelineData } from './types';
+import type { Device, DeviceKind, DeviceState, TimelineData } from './types';
 
 type StatusKind = 'success' | 'error' | 'loading' | null;
 
@@ -46,42 +46,27 @@ class Dashboard {
 
   async init() {
     try {
-      this.devices = await api.fetchDevices();
-      await Promise.all([
-        this.refreshStates(),
-        this.refreshSunsetStatus(),
-        this.refreshLocks(),
-        this.refreshSelections(),
-      ]);
+      const devices = (await api.fetchDevices()) ?? [];
+      this.devices = devices.map((d) => ({ name: d.name, host: d.host, device_type: d.device_type }));
+      for (const d of devices) {
+        if (d.state) {
+          this.states[d.host] = { kind: d.device_type, isOn: d.state.is_on, brightness: d.state.brightness };
+        }
+        if (d.locked) this.locked.add(d.host);
+        if (d.selected) this.selected.add(d.host);
+      }
+      const sunset = await api.fetchSunsetStatus();
+      if (sunset) {
+        this.sunsetEnabled = sunset.enabled;
+        if (sunset.override != null) {
+          this.overrideValue = sunset.override;
+          this.overrideMode = true;
+        }
+      }
     } catch (err) {
       this.setStatus(errText(err), 'error');
     } finally {
       this.loading = false;
-    }
-  }
-
-  async refreshStates() {
-    this.states = await api.fetchStates();
-  }
-
-  async refreshLocks() {
-    const hosts = await api.fetchLocks();
-    this.locked.clear();
-    for (const h of hosts) this.locked.add(h);
-  }
-
-  async refreshSelections() {
-    const hosts = await api.fetchSelections();
-    this.selected.clear();
-    for (const h of hosts) this.selected.add(h);
-  }
-
-  async refreshSunsetStatus() {
-    const data: SunsetStatus = await api.fetchSunsetStatus();
-    this.sunsetEnabled = data.enabled;
-    if (data.override != null) {
-      this.overrideValue = data.override;
-      this.overrideMode = true;
     }
   }
 
@@ -108,7 +93,7 @@ class Dashboard {
     this.busyHosts.add(device.host);
     this.setStatus(`Sending ${action} command...`, 'loading');
     try {
-      await api.control(device.host, device.device_type, action);
+      await api.control(device.host, action === 'on');
       this.#applyOnOff(device.host, action === 'on');
       this.setStatus(`${action.toUpperCase()} sent successfully`, 'success', true);
     } catch (err) {
@@ -122,7 +107,7 @@ class Dashboard {
     this.globalBusy = true;
     this.setStatus(`Sending ${action} to all devices...`, 'loading');
     try {
-      await api.controlAll(action);
+      await api.controlAll(action === 'on');
       for (const d of affected(this.devices, this.selected)) {
         this.#applyOnOff(d.host, action === 'on');
       }
@@ -155,7 +140,7 @@ class Dashboard {
     this.globalBusy = true;
     this.setStatus('Setting color preset for all bulbs...', 'loading');
     try {
-      await api.setColorAll(colorTemp, hue, saturation, brightness);
+      await api.setColorAll(hue, saturation, brightness, colorTemp);
       this.brightness = brightness;
       for (const d of affected(this.devices, this.selected)) {
         if (d.device_type !== 'bulb') continue;
@@ -171,7 +156,7 @@ class Dashboard {
 
   async toggleLock(host: string) {
     try {
-      const locked = await api.toggleLock(host);
+      const locked = await api.setLock(host, !this.locked.has(host));
       if (locked) this.locked.add(host);
       else this.locked.delete(host);
     } catch (err) {
@@ -181,7 +166,7 @@ class Dashboard {
 
   async toggleSelect(host: string) {
     try {
-      const selected = await api.toggleSelect(host);
+      const selected = await api.setSelect(host, !this.selected.has(host));
       if (selected) this.selected.add(host);
       else this.selected.delete(host);
     } catch (err) {
@@ -193,7 +178,7 @@ class Dashboard {
     this.sunsetBusy = enable ? 'on' : 'off';
     this.setStatus(`Turning Sunset ${enable ? 'ON' : 'OFF'}...`, 'loading');
     try {
-      await api.toggleSunset(enable);
+      await api.setSunset(enable);
       this.sunsetEnabled = enable;
       if (!enable) {
         this.overrideMode = false;
@@ -209,7 +194,7 @@ class Dashboard {
 
   async refreshTimeline() {
     try {
-      this.timeline = await api.fetchTimeline();
+      this.timeline = (await api.fetchTimeline()) ?? null;
     } catch (err) {
       this.setStatus(errText(err), 'error', true);
     }
@@ -218,20 +203,20 @@ class Dashboard {
   toggleOverrideMode() {
     this.overrideMode = !this.overrideMode;
     if (!this.overrideMode) {
-      void api.setSunsetOverride(null);
+      void api.setOverride(null);
       this.overrideValue = null;
     }
   }
 
   setOverride(brightness: number) {
     this.overrideValue = brightness;
-    void api.setSunsetOverride(brightness);
+    void api.setOverride(brightness);
   }
 
   /** Commit an override value to the backend without touching local state
    *  (used by the timeline drag, which updates `overrideValue` live). */
   commitOverride(brightness: number) {
-    void api.setSunsetOverride(brightness);
+    void api.setOverride(brightness);
   }
 
   /** True when the timeline should be shown instead of manual controls. */
