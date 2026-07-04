@@ -37,7 +37,11 @@
 
       # build.rs embeds this dist into the Rust binary: build the Vite app
       # first, then compile the backend with those static assets available.
-      rust-project.crates."kasa".crane.args = {
+      # NOTE: set this via extraBuildArgs (final buildPackage only), NOT
+      # crane.args. crane.args feeds buildDepsOnly, so putting the frontend
+      # store path there makes every frontend change bust the dependency cache
+      # and rebuild all crates. extraBuildArgs only reaches the final crate.
+      rust-project.crates."kasa".crane.extraBuildArgs = {
         KASA_FRONTEND_DIST = "${frontend}";
       };
     };
